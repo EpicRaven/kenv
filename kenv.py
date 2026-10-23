@@ -52,7 +52,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 RELAY = os.environ.get("KENV_RELAY", "https://ntfy.sh").rstrip("/")
 STATE_DIR = Path.home() / ".kenv" / "sessions"
 UA = "Mozilla/5.0 (kenv)"
@@ -69,7 +69,8 @@ GPUS = [
 
 CONNECT_RE = re.compile(r"^(?:kenv://)?([a-z0-9][a-z0-9-]*)#([0-9a-f]{32})$")
 VALUE_OPTS = {"-n", "--name", "-id", "--id", "--out", "--to", "--dest", "--idle", "--startup", "-r", "--rename",
-              "-m", "--message", "--since", "--grep", "--to-fmt", "--from", "--limit", "--warn", "--file", "--tunnel", "-uri", "--uri", "--port"}
+              "-m", "--message", "--since", "--grep", "--to-fmt", "--from", "--limit", "--warn", "--file", "--tunnel", "-uri", "--uri", "--port",
+              "--model", "--upload", "--dataset", "--ctx", "--ollama-gpu"}
 
 
 class KenvError(Exception):
@@ -134,8 +135,23 @@ def bar(pct, width=20):
 
 # ----------------------------------------------------------------------------- Kaggle helpers
 
+VERBOSE = False  # --verbose: print every kaggle CLI command before it runs
+
+
+def show_cmd(args):
+    if VERBOSE:
+        say(c("$ " + " ".join(shlex.quote(str(x)) for x in args), "2"))
+
+
 def cli(*args, stdin=None, timeout=None):
+    show_cmd(["kaggle", *args])
     return subprocess.run(["kaggle", *args], capture_output=True, text=True, input=stdin, timeout=timeout)
+
+
+def cli_live(*args):
+    """A kaggle command whose own progress output goes straight to the terminal. -> exit code"""
+    show_cmd(["kaggle", *args])
+    return subprocess.run(["kaggle", *args]).returncode
 
 
 def cli_delete(ref):
@@ -210,6 +226,26 @@ def connect_str(name, secret):
     return f"kenv://{name}#{secret}"
 
 
+def relay_messages(topic, timeout=20):
+    """Every JSON message cached on a relay topic, oldest first. [] when the relay cannot be reached."""
+    try:
+        with http(f"{RELAY}/{topic}/json?poll=1&since=all", timeout=timeout) as r:
+            lines = r.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            ev = json.loads(ln)
+            if ev.get("event") == "message":
+                m = json.loads(ev["message"])
+                if isinstance(m, dict):
+                    out.append(m)
+        except Exception:
+            continue
+    return out
+
+
 class Endpoint:
     """Talks to the agent running on the kernel. URLs are looked up through the relay topic."""
 
@@ -220,21 +256,9 @@ class Endpoint:
 
     def latest(self):
         """Newest message the kernel's agent published (highest generation), or None."""
-        try:
-            with http(f"{RELAY}/{self.topic}/json?poll=1&since=all", timeout=20) as r:
-                lines = r.read().decode("utf-8", "replace").splitlines()
-        except Exception:
-            return None
         best = None
-        for ln in lines:
-            try:
-                ev = json.loads(ln)
-                if ev.get("event") != "message":
-                    continue
-                m = json.loads(ev["message"])
-                if "agent_url" not in m:
-                    continue
-            except Exception:
+        for m in relay_messages(self.topic):
+            if "agent_url" not in m:
                 continue
             if best is None or m.get("gen", 0) >= best.get("gen", 0):
                 best = m
@@ -320,6 +344,12 @@ def list_states():
     return out
 
 
+def live_states():
+    """kenv sessions whose terminal is still open. `kenv ollama serve` sessions (kind "ollama") have no kenv agent
+    to attach to, so `kenv status`, `--url` and friends never pick them."""
+    return [st for st in list_states() if pid_alive(st.get("pid")) and st.get("kind") != "ollama"]
+
+
 def pid_alive(pid):
     if not pid:
         return False
@@ -381,7 +411,7 @@ def find_target():
     s = os.environ.get("KENV_SESSION")
     if s:
         return parse_target(s)
-    live = [st for st in list_states() if pid_alive(st.get("pid"))]
+    live = live_states()
     if len(live) == 1:
         return live[0]["name"], live[0]["secret"]
     return None
@@ -390,7 +420,7 @@ def find_target():
 def need_ep():
     t = find_target()
     if not t:
-        live = [st for st in list_states() if pid_alive(st.get("pid"))]
+        live = live_states()
         hint = ""
         if len(live) > 1:
             hint = "\nSeveral sessions are running here: " + ", ".join(s["name"] for s in live) + \
@@ -428,6 +458,7 @@ def print_info(ep):
 # <project>/.kenv/datasets.json  Kaggle datasets that are attached to every new kernel
 # <project>/.kenv/vN/sessions.json  one entry per session: start, end, duration, how it ended
 # <project>/.kenv/vN/meta.json     version id (kv:...) and optional name
+# <project>/.kenv/ollama.json   `kenv ollama`: the models dataset (slug + model list) and the dev-session URL
 # Only names and hashes live here - never keys, tokens or attach secrets.
 
 PROJECT_DIR = ".kenv"
@@ -854,10 +885,11 @@ class Project:
     def total_time(self, v):
         return sum(e.get("duration_s") or 0 for e in self.sessions(v))
 
-    def open_session(self, v, sid, session, idle_min, gpu):
+    def open_session(self, v, sid, session, idle_min, gpu, **extra):
+        """extra: more fields for the entry, e.g. kind="ollama-build" for kernels that are not a kenv shell."""
         sess = self.sessions(v)
         sess.append({"sid": sid, "session": session, "start": iso(), "end": None, "duration_s": None,
-                     "ended_by": None, "last_seen": iso(), "idle_min": idle_min, "gpu": gpu, "pid": os.getpid()})
+                     "ended_by": None, "last_seen": iso(), "idle_min": idle_min, "gpu": gpu, "pid": os.getpid(), **extra})
         self._save_sessions(v, sess)
         self.set_active(v)
 
@@ -898,6 +930,8 @@ class Project:
                 st = load_state(e["session"]) if e.get("session") else None
                 if st and st.get("sid") == e.get("sid") and pid_alive(st.get("pid")):
                     continue  # genuinely still running in another terminal
+                if e.get("kind") and pid_alive(e.get("pid")):
+                    continue  # e.g. `kenv ollama dataset build` still waiting in another terminal (no session state file)
                 start = from_iso(e.get("start")) or time.time()
                 seen = max(from_iso(e.get("last_seen")) or start, start)
                 end = min(time.time(), seen + int(e.get("idle_min") or 20) * 60)
@@ -925,6 +959,14 @@ class Project:
         ds = [d for d in self.datasets() if d.get("ref") != ref]
         ds.append({"ref": ref, "folder": folder, "updated": iso()})
         write_json(self.kdir / "datasets.json", {"datasets": ds})
+
+    # -- kenv ollama (.kenv/ollama.json: models dataset slug + model list; Phase B adds the serve URL)
+    def ollama_state(self):
+        d = read_json(self.kdir / OLLAMA_FILE, {})
+        return d if isinstance(d, dict) else {}
+
+    def save_ollama(self, d):
+        write_json(self.kdir / OLLAMA_FILE, d)
 
 
 def current_project(create=False):
@@ -3065,11 +3107,13 @@ def ref_for(user, name, gen):
     return f"{user}/kenv-{name}" + (f"-g{gen}" if gen > 1 else "")
 
 
-def push_kernel(ref, cfg, gpu_id, datasets=None):
+def push_kernel(ref, cfg, gpu_id, datasets=None, src=None):
+    """Push a private, internet-on script kernel. `src` replaces the session agent (e.g. the ollama builder)."""
     slug = ref.split("/", 1)[1]
     d = Path(tempfile.mkdtemp(prefix="kenv_"))
     try:
-        src = AGENT_SRC.replace("__CFG__", base64.b64encode(json.dumps(cfg).encode()).decode())
+        if src is None:
+            src = AGENT_SRC.replace("__CFG__", base64.b64encode(json.dumps(cfg).encode()).decode())
         (d / "run.py").write_text(src)
         meta = {"id": ref, "title": slug, "code_file": "run.py", "language": "python",
                 "kernel_type": "script", "is_private": True, "enable_gpu": bool(gpu_id),
@@ -3093,7 +3137,7 @@ def push_kernel(ref, cfg, gpu_id, datasets=None):
         p, out = attempt(datasets or [])
         failed = p.returncode != 0 or "error" in out.lower()
         if failed and datasets and "dataset" in out.lower():  # e.g. a dataset was deleted or is still processing
-            say("[kenv] Could not attach the project's Kaggle dataset(s) - starting without them:\n  "
+            say("[kenv] Could not attach the Kaggle dataset(s) - starting without them:\n  "
                 + out.strip()[:300].replace("\n", "\n  "))
             p, out = attempt([])
             failed = p.returncode != 0 or "error" in out.lower()
@@ -5157,7 +5201,7 @@ def cmd_init(a):
 def cmd_url(a=None):
     t = find_target()
     if not t:
-        live = [st for st in list_states() if pid_alive(st.get("pid"))]
+        live = live_states()
         say("No active kenv session in this terminal.")
         if live:
             say("Sessions running on this machine:")
@@ -5558,6 +5602,51 @@ def dataset_state(ref):
     return text
 
 
+def dataset_title(slug):
+    """Kaggle wants a 6-50 character title."""
+    t = slug if len(slug) >= 6 else f"kenv {slug}"
+    return t[:50]
+
+
+def upload_dataset(folder, ref, message, exists=None, dir_mode="zip", license_name="CC0-1.0", description=None):
+    """Create a PRIVATE dataset from `folder`, or add a new version when `ref` already exists.
+    dataset-metadata.json is written into `folder` for the upload and removed again. -> True when a version was added."""
+    folder = Path(folder)
+    meta_path = folder / "dataset-metadata.json"
+    if exists is None:
+        exists = dataset_state(ref) is not None
+    meta = {"title": dataset_title(ref.split("/", 1)[1]), "id": ref, "licenses": [{"name": license_name}]}
+    if description:
+        meta["description"] = description
+    write_json(meta_path, meta)
+    try:
+        if exists:
+            rc = cli_live("datasets", "version", "-p", str(folder), "-m", message, "-r", dir_mode)
+        else:  # `datasets create` makes a private dataset unless --public is passed
+            rc = cli_live("datasets", "create", "-p", str(folder), "-r", dir_mode)
+    finally:
+        try:
+            meta_path.unlink()
+        except OSError:
+            pass
+    if rc != 0:
+        raise KenvError("The kaggle CLI could not upload the dataset (see its message above).")
+    return exists
+
+
+def wait_dataset_ready(ref, timeout=900):
+    t0 = time.time()
+    while True:
+        st = dataset_state(ref) or ""
+        if "ready" in st:
+            return
+        if "error" in st or time.time() - t0 > timeout:
+            raise KenvError(f"Kaggle did not finish processing {ref} (status: {st or 'unknown'}). "
+                            f"Check https://www.kaggle.com/datasets/{ref}")
+        say(f"[kenv] Kaggle is processing the dataset ({st or 'waiting'}) ...")
+        time.sleep(15)
+
+
 def cmd_data(a):
     sub = a.args[0] if a.args else None
     if sub == "list":
@@ -5590,28 +5679,8 @@ def cmd_data(a):
     exists = dataset_state(ref) is not None
     say(f"[kenv] {'New version of' if exists else 'Creating private dataset'} {ref} from {folder} ...")
     say(c("[kenv] Subfolders are included. The first upload of a big folder can take a while.", "2"))
-    write_json(meta_path, {"title": slug, "id": ref, "licenses": [{"name": "CC0-1.0"}]})
-    try:
-        cmd = ["kaggle", "datasets", "version", "-p", str(folder), "-m", "kenv data push", "-r", "zip"] if exists \
-            else ["kaggle", "datasets", "create", "-p", str(folder), "-r", "zip"]
-        rc = subprocess.run(cmd).returncode  # inherit the terminal so Kaggle's upload progress is visible
-    finally:
-        try:
-            meta_path.unlink()
-        except OSError:
-            pass
-    if rc != 0:
-        raise KenvError("The kaggle CLI could not upload the dataset (see its message above).")
-    t0 = time.time()
-    while True:
-        st = dataset_state(ref) or ""
-        if "ready" in st:
-            break
-        if "error" in st or time.time() - t0 > 900:
-            raise KenvError(f"Kaggle did not finish processing {ref} (status: {st or 'unknown'}). "
-                            f"Check https://www.kaggle.com/datasets/{ref}")
-        say(f"[kenv] Kaggle is processing the dataset ({st or 'waiting'}) ...")
-        time.sleep(15)
+    upload_dataset(folder, ref, "kenv data push", exists=exists)
+    wait_dataset_ready(ref)
     try:
         rel = folder.relative_to(proj.root).as_posix()
     except ValueError:
@@ -8507,7 +8576,7 @@ def ui_sessions(proj, v):
         out.append({"sid": e.get("sid"), "start": e.get("start"), "end": iso(end) if end else None, "duration_s": secs,
                     "state": "running" if running else ("ended" if e.get("end") else "lost"),
                     "ended_by": e.get("ended_by"), "estimated": bool(e.get("estimated")) or (not e.get("end") and not running),
-                    "gpu": e.get("gpu"), "gpu_log": e.get("gpu_log") or [], "idle_min": e.get("idle_min")})
+                    "gpu": e.get("gpu"), "gpu_log": e.get("gpu_log") or [], "idle_min": e.get("idle_min"), "kind": e.get("kind")})
     return out
 
 
@@ -8536,7 +8605,7 @@ def ui_overview(proj, only):
     return {"project": proj.root.name, "kenv": VERSION, "only": only, "active": proj.last_active(),
             "branch": proj.current_branch(), "live": bool(proj.live_session()), "versions": rows, "branches": branches,
             "tags": [{"name": k, "version": x} for k, x in sorted(proj.tags().items()) if x in keep],
-            "quota": not only, "generated": iso()}
+            "quota": not only, "ollama": bool((proj.ollama_state().get("dataset") or {}).get("ref")), "generated": iso()}
 
 
 def ui_version(proj, v):
@@ -8651,6 +8720,36 @@ def ui_quota():
                      "your quota, GPU use in the browser is not included, and the week may reset on another day.")}
 
 
+def ui_ollama(proj):
+    """The models dataset from .kenv/ollama.json and every `kenv ollama` build logged in this project."""
+    st = proj.ollama_state()
+    builds, serves = [], []
+    for v in proj.version_names():
+        doc, _ = ui_core(proj, v)
+        runs = {r.get("session"): r for r in (doc.get("runs") or {}).values()
+                if isinstance(r, dict) and r.get("kind") == "ollama-build"}
+        for e in ui_sessions(proj, v):
+            if e.get("kind") == "ollama-serve":
+                serves.append({**e, "version": v})
+            if e.get("kind") != "ollama-build":
+                continue
+            r = runs.get(e["sid"]) or {}
+            builds.append({**e, "version": v, "label": r.get("label"), "status": r.get("status") or
+                           ("running" if e["state"] == "running" else None), "error": r.get("error")})
+    builds.sort(key=lambda b: b.get("start") or "", reverse=True)
+    serves.sort(key=lambda b: b.get("start") or "", reverse=True)
+    d = st.get("dataset") or {}
+    srv = dict(st.get("serve") or {})
+    if srv:   # the saved URL only means something while that session's terminal is still open
+        e = next((x for x in serves if x.get("sid") == srv.get("sid")), None)
+        srv["running"] = bool(e and e.get("state") == "running")
+        if not srv["running"]:
+            srv["url"] = None
+    return {"dataset": d or None, "gguf_sources": st.get("gguf_sources") or {}, "builds": builds,
+            "serve": srv or None, "serves": serves,
+            "builder": d.get("builder"), "default_name": OLLAMA_DATASET_DEFAULT}
+
+
 def ui_api(proj, only, name, q):
     def one(k, d=""):
         return (q.get(k) or [d])[0]
@@ -8668,6 +8767,8 @@ def ui_api(proj, only, name, q):
         if only:
             raise UiNotFound("diffs compare two versions; this dashboard shows only " + only)
         return ui_diff(proj, ui_resolve(proj, one("from"), only), ui_resolve(proj, one("to"), only))
+    if name == "ollama":
+        return ui_ollama(proj)
     if name == "quota":
         if only:
             raise UiNotFound("the quota estimate is not part of a single-version dashboard")
@@ -8862,6 +8963,1101 @@ def cmd_ui(a):
     return 0
 
 
+# ----------------------------------------------------------------------------- kenv ollama (Phase A: the models dataset)
+#
+# `kenv ollama dataset build` pushes a CPU-only, internet-on builder kernel. The kernel installs Ollama, pulls the models
+# into /kaggle/working/models, tars them into ollama_models.tar with a manifest.json, and uploads both as a PRIVATE
+# dataset with the Kaggle Secrets KAGGLE_USERNAME / KAGGLE_KEY when they are attached to it. Without them, the tar stays in
+# the kernel's output and this machine downloads it and uploads it with its own kaggle CLI (the fallback).
+# A new build adds a VERSION to an existing dataset: the builder attaches the dataset, unpacks the models already in it,
+# pulls the new ones on top, and uploads everything again (a Kaggle dataset version replaces all of its files).
+#
+# .kenv/ollama.json   {"dataset": {"ref", "models": [...], "upload_method", "updated", ...}, "gguf_sources": {...}}
+
+OLLAMA_FILE = "ollama.json"
+OLLAMA_DATASET_DEFAULT = "ollama-models"
+OLLAMA_BUILDER = "ollama-kenv-builder"   # one builder kernel per account, kept between builds (see cmd_ollama_build)
+OLLAMA_TAR = "ollama_models.tar"
+OLLAMA_STATUS = "kenv_ollama_status.json"
+OLLAMA_BUILD_TIMEOUT = 6 * 3600          # Kaggle itself stops a CPU kernel after 12 h
+OLLAMA_OUTPUT_MAX = 19 * 1024 ** 3       # Kaggle keeps at most ~20 GB of a kernel's /kaggle/working as output
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
+GGUF_MAGIC = b"GGUF"
+
+OLLAMA_USAGE = """\
+Usage: kenv ollama dataset build --model <name> [--model <name> ...] [--name ollama-models]
+                                 [--upload auto|kernel|local] [--replace] [-f] [--verbose]
+       kenv ollama dataset add-gguf <file.gguf> --name <model> [--dataset ollama-models]
+       kenv ollama dataset          show the models dataset saved in .kenv/ollama.json
+       kenv ollama serve [--model <name>] [--gpu t4|t4x2|p100|l4] [--ctx 16384] [--pull] [--idle <min>]"""
+
+OLLAMA_SECRETS_HELP = """\
+To let the builder kernel upload by itself (the tar then never touches this machine):
+  1. Open https://www.kaggle.com/code/{builder}/edit
+  2. Add-ons -> Secrets -> Add secret: KAGGLE_USERNAME = your username, KAGGLE_KEY = the key from your kaggle.json
+     (or one secret KAGGLE_API_TOKEN), and tick "attached" for this notebook.
+  3. Close the editor without saving a version, and run the build again.
+kenv keeps this one builder kernel between builds (it is not a kenv-* kernel, so `kenv --sweep` leaves it alone)
+because Kaggle attaches secrets per notebook. Whether an attachment survives a version pushed by the API is not
+documented: the next build reports which upload method worked."""
+
+OLLAMA_KERNEL_COMMON = r'''# kenv ollama kernel - generated by kenv.py. Shared part of the dataset builder and the dev-session server.
+import base64, json, os, re, shlex, shutil, subprocess, tarfile, threading, time, urllib.request
+
+CFG = json.loads(base64.b64decode("__CFG__"))
+WORK = "/kaggle/working"
+MODELS = os.path.join(WORK, "models")
+API = "http://127.0.0.1:11434"
+LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost: never through a proxy
+SOURCES = {}
+T0 = time.time()
+
+
+def log(*a):
+    print("[kenv-ollama %5ds]" % (time.time() - T0), *a, flush=True)
+
+
+def publish(**m):
+    """Messages for the waiting `kenv` on your machine, through the same relay as kenv sessions (best effort)."""
+    body = json.dumps(dict(m, kenv_ollama=CFG["build"], t=time.time())).encode()
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(CFG["relay"] + "/" + CFG["topic"], data=body, headers={"User-Agent": "kenv"})
+            urllib.request.urlopen(req, timeout=15).read()
+            return
+        except Exception:
+            time.sleep(2)
+
+
+def sh(cmd, env=None, check=True):
+    log("$", cmd)
+    p = subprocess.run(cmd, shell=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    tail = (p.stdout or "")[-3000:]
+    if tail.strip():
+        print(tail, flush=True)
+    if p.returncode != 0 and check:
+        raise RuntimeError("command failed (exit %d): %s\n%s" % (p.returncode, cmd, tail[-800:]))
+    return p.returncode, tail
+
+
+def api(path, payload=None, timeout=30):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(API + path, data=data, headers={"Content-Type": "application/json"})
+    return LOCAL.open(req, timeout=timeout)
+
+
+def find_input(names, must=""):
+    """Shortest path under /kaggle/input to a file called one of `names` whose path contains `must`."""
+    hits = []
+    for root, dirs, files in os.walk("/kaggle/input"):
+        hits += [os.path.join(root, n) for n in files if n in names and must in os.path.join(root, n)]
+    return min(hits, key=len) if hits else None
+
+
+def install():
+    stage("install", "zstd, pciutils, ollama")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    sh("apt-get update -qq", env)
+    sh("apt-get install -y -qq zstd pciutils", env)
+    sh("curl -fsSL https://ollama.com/install.sh -o /tmp/ollama_install.sh")
+    sh("sh /tmp/ollama_install.sh", env)
+    if not shutil.which("ollama"):
+        raise RuntimeError("the Ollama install script finished but `ollama` is not on PATH")
+
+
+def unpack_models(slug):
+    """ollama_models.tar of the attached dataset `slug` -> MODELS. -> False when the dataset is not under /kaggle/input."""
+    tar = find_input({"ollama_models.tar"}, slug)
+    src = None
+    if not tar:  # in case Kaggle unpacked the archive when it processed the dataset
+        for root, dirs, files in os.walk("/kaggle/input"):
+            if slug in root and "manifests" in dirs and "blobs" in dirs:
+                src = root
+                break
+    if not tar and not src:
+        return False
+    os.makedirs(MODELS, exist_ok=True)
+    if tar:
+        with tarfile.open(tar) as t:
+            try:
+                t.extractall(MODELS, filter="data")
+            except TypeError:  # Python without tar filters (the archive is our own)
+                t.extractall(MODELS)
+    else:
+        shutil.copytree(src, MODELS, dirs_exist_ok=True)
+    man = find_input({"manifest.json"}, slug)
+    if man:
+        try:
+            for m in json.load(open(man)).get("models", []):
+                SOURCES[m["name"]] = m.get("source", "dataset")
+        except Exception:
+            pass
+    return True
+
+
+def start_ollama(host="127.0.0.1:11434", extra=None, logpath="/tmp/ollama-serve.log"):
+    """-> (process, version) once the API answers."""
+    env = dict(os.environ, OLLAMA_MODELS=MODELS, OLLAMA_HOST=host, **(extra or {}))
+    logf = open(logpath, "a")
+    p = subprocess.Popen(["ollama", "serve"], env=env, stdout=logf, stderr=subprocess.STDOUT)
+    for _ in range(120):
+        try:
+            with api("/api/version", timeout=5) as r:
+                ver = json.loads(r.read()).get("version")
+            log("ollama", ver, "is serving on", host, "OLLAMA_MODELS =", MODELS)
+            return p, ver
+        except Exception:
+            if p.poll() is not None:
+                break
+            time.sleep(1)
+    raise RuntimeError("ollama serve did not start:\n" + open(logpath).read()[-1500:])
+
+
+def pull(name):
+    stage("pull", name)
+    last, t = None, 0.0
+    with api("/api/pull", {"model": name, "name": name, "stream": True}, timeout=900) as r:
+        for line in r:
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if ev.get("error"):
+                raise RuntimeError("ollama pull %s: %s" % (name, ev["error"]))
+            if ev.get("total") and time.time() - t > 20:
+                t = time.time()
+                msg = "%s %.0f%% of %.2f GB" % (name, 100.0 * ev.get("completed", 0) / ev["total"], ev["total"] / 1024 ** 3)
+                log(msg)
+                publish(stage="pull", msg=msg)
+            last = ev.get("status") or last
+    if last != "success":
+        raise RuntimeError("ollama pull %s ended with %r" % (name, last))
+    SOURCES[name] = "pull"
+
+
+def model_names():
+    return [{"name": m["name"], "size": m["size"]} for m in list_models()]   # relay messages stay small (< 4 KB)
+
+
+def list_models():
+    with api("/api/tags") as r:
+        tags = json.loads(r.read()).get("models", [])
+    out = []
+    for m in sorted(tags, key=lambda x: x.get("name", "")):
+        d = m.get("details") or {}
+        out.append({"name": m.get("name"), "size": m.get("size", 0), "digest": m.get("digest"),
+                    "parameter_size": d.get("parameter_size"), "quantization": d.get("quantization_level"),
+                    "family": d.get("family"), "source": SOURCES.get(m.get("name"), "dataset")})
+    return out
+'''
+
+OLLAMA_BUILD_SRC = OLLAMA_KERNEL_COMMON + r'''
+# ---- the dataset builder (`kenv ollama dataset build`): CPU only, internet on
+OUT = os.path.join(WORK, "ollama_dataset")       # the dataset folder: ollama_models.tar + manifest.json
+STATUS = os.path.join(WORK, "kenv_ollama_status.json")
+TAR = os.path.join(OUT, "ollama_models.tar")
+R = {"build": CFG["build"], "ok": False, "stage": "boot", "error": None, "upload": None, "upload_error": None,
+     "base_found": None, "tar_bytes": 0, "models": [], "ollama_version": None}
+
+
+def save_status():
+    with open(STATUS, "w") as f:
+        json.dump(R, f, indent=2)
+
+
+def stage(name, msg=""):
+    R["stage"] = name
+    log(name, msg)
+    save_status()
+    publish(stage=name, msg=msg, ok=R["ok"], upload=R["upload"], tar_bytes=R["tar_bytes"])
+
+
+def load_base():
+    """Unpack the models that are already in the dataset, so the new version keeps them."""
+    stage("base", "unpacking the models already in " + CFG["base"])
+    if not unpack_models(CFG["base"].split("/", 1)[1]):
+        R["base_found"] = False
+        raise RuntimeError("The existing dataset %s is not attached to this kernel (nothing under /kaggle/input). "
+                           "Refusing to upload: the new version would drop the models already in it. "
+                           "Run the build again, or rebuild from scratch with --replace." % CFG["base"])
+    R["base_found"] = True
+
+
+def import_ggufs():
+    for i, g in enumerate(CFG["gguf"]):
+        slug = g["ref"].split("/", 1)[1]
+        path = find_input({g["file"]}, slug)
+        if not path:
+            raise RuntimeError("GGUF %s not found under /kaggle/input (is the dataset %s attached?)" % (g["file"], g["ref"]))
+        mf = find_input({"Modelfile"}, slug)
+        lines = open(mf).read().splitlines() if mf else ["FROM ./" + g["file"]]
+        lines = [("FROM " + path) if ln.strip().upper().startswith("FROM ") else ln for ln in lines]
+        tmp = "/tmp/kenv_modelfile_%d" % i
+        with open(tmp, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        stage("gguf", "ollama create " + g["name"])
+        sh("ollama create %s -f %s" % (shlex.quote(g["name"]), tmp), dict(os.environ, OLLAMA_HOST="127.0.0.1:11434"))
+        SOURCES[g["name"]] = "gguf"
+
+
+def make_tar():
+    """Manifests first, then the blobs; each file is removed once it is in the tar, so the disk holds one copy."""
+    stage("tar", "packing the models folder")
+    os.makedirs(OUT, exist_ok=True)
+    files = []
+    for root, dirs, fs in os.walk(MODELS):
+        files += [os.path.join(root, n) for n in fs]
+    files.sort(key=lambda f: (os.sep + "blobs" + os.sep in f, f))
+    with tarfile.open(TAR, "w", format=tarfile.PAX_FORMAT) as t:
+        for f in files:
+            t.add(f, arcname=os.path.relpath(f, MODELS), recursive=False)
+            os.remove(f)
+    shutil.rmtree(MODELS, ignore_errors=True)
+    R["tar_bytes"] = os.path.getsize(TAR)
+    log("ollama_models.tar: %.2f GB" % (R["tar_bytes"] / 1024 ** 3))
+
+
+def secrets_env():
+    """-> (env with Kaggle credentials, None) or (None, reason). Values never reach the log or the output."""
+    try:
+        from kaggle_secrets import UserSecretsClient
+    except Exception as e:
+        return None, "kaggle_secrets is not available on this kernel (%s)" % e
+    client, got, errs = UserSecretsClient(), {}, []
+    for k in ("KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_API_TOKEN"):
+        try:
+            v = client.get_secret(k)
+            if v:
+                got[k] = v
+        except Exception as e:
+            errs.append("%s: %s" % (k, str(e)[:160]))
+    if ("KAGGLE_USERNAME" in got and "KAGGLE_KEY" in got) or "KAGGLE_API_TOKEN" in got:
+        return got, None
+    return None, "the Kaggle Secrets KAGGLE_USERNAME + KAGGLE_KEY are not attached to this kernel (%s)" % "; ".join(errs)[:500]
+
+
+def upload():
+    creds, why = secrets_env()
+    if not creds:
+        R["upload"], R["upload_error"] = "not-possible", why
+        log("in-kernel upload not possible:", why)
+        return
+    stage("upload", "uploading from the kernel to " + CFG["dataset"]["ref"])
+    cfgdir = "/tmp/kenv_kaggle"   # never under /kaggle/working: that folder is saved as the kernel's output
+    os.makedirs(cfgdir, exist_ok=True)
+    env = dict(os.environ, KAGGLE_CONFIG_DIR=cfgdir, **creds)
+    sh("pip install -q -U kaggle", check=False)
+    ref = CFG["dataset"]["ref"]
+    meta = os.path.join(OUT, "dataset-metadata.json")
+    with open(meta, "w") as f:
+        json.dump({"title": CFG["dataset"]["title"], "id": ref, "licenses": [{"name": "other"}],
+                   "description": CFG["dataset"]["description"]}, f)
+    rc, out = sh("kaggle datasets status " + shlex.quote(ref), env, check=False)
+    exists = rc == 0 and not any(w in out.lower() for w in ("404", "not found", "403", "forbidden", "could not find"))
+    if exists:
+        cmd = "kaggle datasets version -p %s -m %s -r skip" % (OUT, shlex.quote(CFG["message"]))
+    else:
+        cmd = "kaggle datasets create -p %s -r skip" % OUT   # private unless --public is given
+    rc, out = sh(cmd, env, check=False)
+    os.remove(meta)
+    if rc != 0 or "error" in out.lower():
+        R["upload"], R["upload_error"] = "failed", out[-800:]
+        return
+    R["upload"], R["created"] = "kernel", not exists
+    os.remove(TAR)  # uploaded: keep the kernel's saved output small, so kenv only downloads the status files
+
+
+def main():
+    srv = None
+    try:
+        install()
+        if CFG.get("base"):
+            load_base()
+        srv, R["ollama_version"] = start_ollama()
+        import_ggufs()
+        for m in CFG["pull"]:
+            pull(m)
+        R["models"] = list_models()
+        if not R["models"]:
+            raise RuntimeError("no models ended up in the models folder")
+        srv.terminate()
+        srv.wait(30)
+        srv = None
+        make_tar()
+        with open(os.path.join(OUT, "manifest.json"), "w") as f:
+            json.dump({"format": 1, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kenv": CFG["kenv"],
+                       "ollama_version": R["ollama_version"], "tar": "ollama_models.tar", "tar_bytes": R["tar_bytes"],
+                       "models": R["models"]}, f, indent=2)
+        if CFG["upload"] != "local":
+            upload()
+        if R["upload"] == "kernel":
+            R["ok"] = True
+        elif CFG["upload"] == "kernel":
+            R["error"] = "in-kernel upload did not work (--upload kernel): %s" % R["upload_error"]
+        elif R["tar_bytes"] > CFG["output_max"]:
+            R["error"] = ("the tar is %.1f GB, more than Kaggle saves as kernel output, and the in-kernel upload did not "
+                          "work: %s" % (R["tar_bytes"] / 1024 ** 3, R["upload_error"]))
+        else:
+            R["ok"] = True   # the tar waits in the output for the local fallback upload
+        stage("done" if R["ok"] else "failed", R["error"] or "")
+    except Exception as e:
+        R["error"] = str(e)[-2000:]
+        stage("failed", R["error"][:400])
+    finally:
+        save_status()
+        if srv is not None:
+            srv.terminate()
+
+
+main()
+'''
+
+OLLAMA_SERVE_SRC = OLLAMA_KERNEL_COMMON + r'''
+# ---- the dev session (`kenv ollama serve`): GPU, internet on, the models dataset attached as input.
+# Ollama listens on 0.0.0.0:11434; a cloudflared quick tunnel makes it reachable at https://<random>.trycloudflare.com.
+# The kernel stops itself when the kenv on your machine stops sending heartbeats (closed terminal, kill -9), after
+# max_hours, or when kenv asks it to through the relay.
+CF = "/tmp/cloudflared"
+LOGPATH = "/tmp/ollama-serve.log"
+REQ_RE = re.compile(r"\|\s*(\d{3})\s*\|.*\|\s*(GET|POST|HEAD|DELETE)\s+\"?(/api/[a-z]+|/v1/[a-z/]+)")
+WORK_PATHS = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings", "/v1/")   # what counts as "in use"
+STATE = {"url": None, "last_request": None, "requests": 0, "stage": "boot", "beat": time.time()}
+
+
+def stage(name, msg="", **kw):
+    STATE["stage"] = name
+    log(name, msg)
+    publish(stage=name, msg=msg, **kw)
+
+
+def gpu_info():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout
+        return [dict(zip(("name", "mem_total_mb", "mem_used_mb"), [x.strip() for x in ln.split(",")])) for ln in out.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def get_cloudflared():
+    if os.path.exists(CF):
+        return
+    url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+    req = urllib.request.Request(url, headers={"User-Agent": "kenv"})
+    with urllib.request.urlopen(req, timeout=180) as r, open(CF, "wb") as f:
+        shutil.copyfileobj(r, f)
+    os.chmod(CF, 0o755)
+
+
+def tunnel():
+    """-> (process, https://<random>.trycloudflare.com). The Host header is rewritten so Ollama accepts the requests."""
+    for attempt in range(3):
+        p = subprocess.Popen([CF, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://localhost:11434",
+                              "--http-host-header", "localhost:11434"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        found = []
+
+        def pump(p=p, found=found):
+            for ln in p.stdout:  # keep draining so the pipe never fills
+                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", ln)
+                if m and not found:
+                    found.append(m.group(0))
+
+        threading.Thread(target=pump, daemon=True).start()
+        t = time.time()
+        while time.time() - t < 60 and not found and p.poll() is None:
+            time.sleep(0.5)
+        if found:
+            return p, found[0]
+        p.kill()
+    raise RuntimeError("cloudflared did not give a trycloudflare.com URL (3 tries)")
+
+
+def check_public(url, tries=20):
+    """The tunnel answers GET /api/tags from the outside (a fresh quick tunnel's DNS can lag a little)."""
+    for _ in range(tries):
+        try:
+            req = urllib.request.Request(url + "/api/tags", headers={"User-Agent": "kenv"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+    return False
+
+
+def warm(model):
+    """Load the model into VRAM now, so the first request from your editor is not the slow one."""
+    stage("load", "loading %s into GPU memory (num_ctx %d)" % (model, CFG["ctx"]))
+    with api("/api/generate", {"model": model, "prompt": "", "keep_alive": CFG["keep_alive"],
+                               "options": {"num_ctx": CFG["ctx"]}}, timeout=600) as r:
+        r.read()
+    try:
+        with api("/api/ps") as r:
+            for m in json.loads(r.read()).get("models", []):
+                if m.get("name") == model:
+                    return {"size_vram": m.get("size_vram"), "size": m.get("size")}
+    except Exception:
+        pass
+    return {}
+
+
+def follow_log():
+    """Count model requests in Ollama's log (the GIN access lines) - the only activity signal there is.
+    Starts at the end of the log, so kenv's own warm-up and checks before `ready` are not counted."""
+    try:
+        pos = os.path.getsize(LOGPATH)
+    except OSError:
+        pos = 0
+    while True:
+        try:
+            with open(LOGPATH, errors="replace") as f:
+                f.seek(pos)
+                for ln in f:
+                    m = REQ_RE.search(ln)
+                    if m and m.group(3).startswith(WORK_PATHS):
+                        STATE["last_request"] = time.time()
+                        STATE["requests"] += 1
+                pos = f.tell()
+        except OSError:
+            pass
+        time.sleep(5)
+
+
+def inbox():
+    """Heartbeats and commands from your machine: messages on the relay topic with from == local."""
+    since = "all"
+    while True:
+        try:
+            req = urllib.request.Request(CFG["relay"] + "/" + CFG["topic"] + "/json?poll=1&since=" + since,
+                                         headers={"User-Agent": "kenv"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                for ln in r.read().decode("utf-8", "replace").splitlines():
+                    ev = json.loads(ln)
+                    if ev.get("event") != "message":
+                        continue
+                    since = ev.get("id") or since
+                    m = json.loads(ev["message"])
+                    if m.get("from") != "local" or m.get("kenv_ollama") != CFG["build"]:
+                        continue
+                    STATE["beat"] = max(STATE["beat"], m.get("t", 0))
+                    if m.get("cmd") == "stop":
+                        STATE["stop"] = "stop requested from your machine"
+        except Exception:
+            pass
+        time.sleep(20)
+
+
+def main():
+    srv = cfp = None
+    try:
+        stage("boot", "GPU: " + (", ".join(g["name"] for g in gpu_info()) or "none found"))
+        install()
+        have_ds = False
+        if CFG.get("dataset"):
+            stage("models", "unpacking " + CFG["dataset"])
+            have_ds = unpack_models(CFG["dataset"].split("/", 1)[1])
+            if not have_ds:
+                stage("warn", "the dataset %s is not attached - pulling the models instead" % CFG["dataset"])
+        env = {"OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0", "OLLAMA_KEEP_ALIVE": CFG["keep_alive"],
+               "OLLAMA_CONTEXT_LENGTH": str(CFG["ctx"])}
+        srv, ver = start_ollama("0.0.0.0:11434", env, LOGPATH)
+        have = {m["name"] for m in list_models()}
+        for m in CFG["models"]:
+            if m not in have:
+                if have_ds and not CFG.get("pull"):
+                    raise RuntimeError("model %s is not in the dataset %s. Add it: kenv ollama dataset build --model %s "
+                                       "(or start with --pull to download it in this session)" % (m, CFG["dataset"], m))
+                pull(m)
+        vram = warm(CFG["models"][0])
+        stage("tunnel", "starting cloudflared")
+        get_cloudflared()
+        cfp, url = tunnel()
+        ok = check_public(url)
+        STATE["url"] = url
+        threading.Thread(target=follow_log, daemon=True).start()
+        threading.Thread(target=inbox, daemon=True).start()
+        stage("ready", url, url=url, reachable=ok, ollama_version=ver, models=model_names(), gpus=gpu_info(),
+              vram=vram, from_dataset=have_ds)
+        STATE["beat"] = time.time()
+        last_status = 0
+        while True:   # keep the kernel alive while you use it
+            time.sleep(10)
+            now = time.time()
+            if srv.poll() is not None:
+                log("ollama serve exited - restarting it")
+                srv, ver = start_ollama("0.0.0.0:11434", env, LOGPATH)
+            if cfp.poll() is not None:
+                log("cloudflared exited - opening a new tunnel")
+                cfp, url = tunnel()
+                STATE["url"] = url
+                stage("ready", url, url=url, reachable=check_public(url), ollama_version=ver, models=model_names(),
+                      gpus=gpu_info(), vram=vram, from_dataset=have_ds, renewed=True)
+            if STATE.get("stop"):
+                stage("stopped", STATE["stop"])
+                break
+            if now - STATE["beat"] > CFG["idle_min"] * 60:
+                stage("stopped", "no heartbeat from your machine for %d min" % CFG["idle_min"])
+                break
+            if now - T0 > CFG["max_hours"] * 3600:
+                stage("stopped", "reached the %g h limit of this session" % CFG["max_hours"])
+                break
+            if now - last_status > 60:
+                last_status = now
+                publish(stage="running", url=STATE["url"], last_request=STATE["last_request"],
+                        requests=STATE["requests"], gpus=gpu_info())
+    except Exception as e:
+        stage("failed", str(e)[-1500:])
+    finally:
+        for p in (cfp, srv):
+            if p is not None:
+                p.terminate()
+
+
+main()
+'''
+
+
+def norm_model(name):
+    """'qwen2.5-coder:7b' stays, 'llama3.2' -> 'llama3.2:latest' (how Ollama lists it)."""
+    n = (name or "").strip()
+    if not MODEL_RE.match(n) or ".." in n:
+        raise KenvError(f"'{name}' does not look like an Ollama model name (e.g. qwen2.5-coder:7b, hf.co/user/repo:Q4_K_M).")
+    return n if ":" in n.rsplit("/", 1)[-1] else n + ":latest"
+
+
+def ollama_slug(name):
+    s = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:50].strip("-")
+    if len(s) < 3:
+        raise KenvError(f"'{name}' is not a usable dataset name: use at least 3 letters/digits (a-z, 0-9, -).")
+    return s
+
+
+def ollama_project():
+    """The project of this folder (made on first use, like `kenv data push`) and the version its builds are logged in."""
+    try:
+        proj = current_project()
+    except KenvError:
+        proj = Project(Path.cwd().resolve())
+    proj.ensure()
+    if not proj.version_names():
+        proj.new_version()
+    return proj, proj.last_active()
+
+
+def ollama_dataset_ref(proj, user, name):
+    saved = (proj.ollama_state().get("dataset") or {}).get("ref")
+    if name:
+        return f"{user}/{ollama_slug(name)}"
+    return saved or f"{user}/{OLLAMA_DATASET_DEFAULT}"
+
+
+def ollama_known_models(proj, ref):
+    d = proj.ollama_state().get("dataset") or {}
+    return [m["name"] for m in d.get("models", []) if isinstance(m, dict) and m.get("name")] if d.get("ref") == ref else []
+
+
+def builder_status(ref):
+    p = cli("kernels", "status", ref)
+    return (p.stdout + p.stderr).strip().lower() if p.returncode == 0 else ""
+
+
+def wait_build(builder, build, topic, timeout=OLLAMA_BUILD_TIMEOUT):
+    """Follow the builder's progress on the relay until Kaggle reports the kernel finished. -> final Kaggle status text"""
+    t0, ours, last, n, status = time.time(), False, None, 0, ""
+    while True:
+        msgs = [m for m in relay_messages(topic) if m.get("kenv_ollama") == build]
+        if msgs:
+            ours = True
+            m = msgs[-1]
+            line = f"{m.get('stage')}" + (f": {m['msg']}" if m.get("msg") else "")
+            if line != last:
+                say(f"[kenv] builder {dur(time.time() - t0):>6}  {line}")
+                last = line
+        if n % 3 == 0:
+            status = builder_status(builder)
+            if any(w in status for w in ("running", "queued")):
+                ours = True
+            # right after a push Kaggle can still report the PREVIOUS version as complete: only trust an end state
+            # once this build was seen running (or after 5 minutes; the status file's build id is checked anyway)
+            if ours or time.time() - t0 > 300:
+                if "complete" in status:
+                    return status
+                if "error" in status or "cancel" in status:
+                    return status
+        if time.time() - t0 > timeout:
+            raise KenvError(f"The build did not finish within {timeout // 3600} hours. "
+                            f"Check https://www.kaggle.com/code/{builder}")
+        if n % 18 == 17 and not msgs:
+            say(f"[kenv] still waiting for the builder ({dur(time.time() - t0)}, Kaggle: {status or 'unknown'}) ...")
+        n += 1
+        time.sleep(10)
+
+
+def local_log_tail(folder, n=1500):
+    for f in sorted(Path(folder).rglob("*.log")):
+        say("---- builder log (tail) ----")
+        say(f.read_text(errors="replace")[-n:])
+        return
+
+
+def run_ollama_build(proj, ver, user, ds_ref, pull, ggufs, a):
+    """Push the builder, wait, upload (in the kernel, or the local fallback), save .kenv/ollama.json. -> exit code"""
+    upload_mode = (a.upload or "auto").lower()
+    if upload_mode not in ("auto", "kernel", "local"):
+        raise KenvError("--upload takes auto, kernel or local")
+    builder = f"{user}/{OLLAMA_BUILDER}"
+    running = builder_status(builder)
+    if any(w in running for w in ("running", "queued")):
+        raise KenvError(f"A build is still running: https://www.kaggle.com/code/{builder}\n"
+                        f"Wait for it to finish, or stop it with: kaggle kernels delete {builder}")
+    exists = dataset_state(ds_ref) is not None
+    if exists:
+        wait_dataset_ready(ds_ref)   # a dataset that is still processing cannot be attached
+    base = ds_ref if exists and not a.replace else None
+    known = ollama_known_models(proj, ds_ref)
+    slug = ds_ref.split("/", 1)[1]
+    names = pull + [g["name"] for g in ggufs]
+    build, secret = secrets.token_hex(6), secrets.token_hex(16)
+    topic = topic_of(f"ollama-build-{build}", secret)
+    cfg = {"build": build, "relay": RELAY, "topic": topic, "pull": pull, "gguf": ggufs, "base": base,
+           "upload": upload_mode, "kenv": VERSION, "output_max": OLLAMA_OUTPUT_MAX,
+           "message": f"kenv: add {', '.join(names)}"[:200] if base else "kenv: models",
+           "dataset": {"ref": ds_ref, "title": dataset_title(slug),
+                       "description": "Ollama models packed by kenv (`kenv ollama dataset build`). ollama_models.tar "
+                                      "unpacks into an OLLAMA_MODELS folder; manifest.json lists the models."}}
+    src = OLLAMA_BUILD_SRC.replace("__CFG__", base64.b64encode(json.dumps(cfg).encode()).decode())
+    inputs = ([base] if base else []) + [g["ref"] for g in ggufs]
+
+    say(f"[kenv] Models dataset : {c(ds_ref, '1')} ({'new version' if exists else 'new private dataset'}"
+        f"{', rebuilt from scratch' if exists and a.replace else ''})")
+    if base:
+        say(f"[kenv] Keeps         : {', '.join(known) if known else 'the models already in it (from its manifest)'}")
+    say(f"[kenv] Adds           : {', '.join(names)}")
+    say(f"[kenv] Builder kernel : https://www.kaggle.com/code/{builder}  (CPU only, internet on)")
+    say(f"[kenv] Upload         : {upload_mode}" + {"auto": " (from the kernel with Kaggle Secrets, else via this machine)",
+                                                     "kernel": " (from the kernel only)", "local": " (via this machine)"}[upload_mode])
+
+    sid, t0, ended, err, rc = secrets.token_hex(4), time.time(), "build failed", None, 1
+    proj.open_session(ver, sid, "ollama-build", 20, "none", kind="ollama-build")
+    stage_dir = proj.kdir / "ollama-build"
+    keep_stage = False
+    try:
+        say(f"[kenv] Pushing {builder} ...")
+        push_kernel(builder, None, None, inputs, src=src)
+        say("[kenv] Building on Kaggle (install + download; a 7B model is usually 5-15 min). "
+            "Ctrl-C stops waiting, not the build.")
+        final = wait_build(builder, build, topic)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True)
+        news = [m for m in relay_messages(topic) if m.get("kenv_ollama") == build]
+        big = next((m.get("tar_bytes") for m in reversed(news) if m.get("tar_bytes")), 0)
+        if news and news[-1].get("upload") != "kernel" and big:
+            free = shutil.disk_usage(stage_dir).free
+            if free < big * 1.05 + 512 * 1024 ** 2:
+                raise KenvError(f"The fallback upload needs to download {human(big)} into {stage_dir}, "
+                                f"but only {human(free)} is free there.")
+            say(f"[kenv] The kernel could not upload by itself - downloading {human(big)} to upload it from here ...")
+        say("[kenv] Fetching the builder's output ...")
+        cli_live("kernels", "output", builder, "-p", str(stage_dir))
+        st_file = next(iter(stage_dir.rglob(OLLAMA_STATUS)), None)
+        status = read_json(st_file, None) if st_file else None
+        if not isinstance(status, dict):
+            local_log_tail(stage_dir)
+            raise KenvError(f"The builder finished ({final}) without a status file. See https://www.kaggle.com/code/{builder}")
+        if status.get("build") != build:
+            raise KenvError("Kaggle returned the output of an older build. Wait a minute and run the build again.")
+        if not status.get("ok"):
+            local_log_tail(stage_dir)
+            raise KenvError(f"The build failed at '{status.get('stage')}': {status.get('error')}")
+
+        method = status.get("upload")
+        if method != "kernel":
+            say(c(f"[kenv] In-kernel upload: {status.get('upload_error') or 'skipped (--upload local)'}", "33"))
+            tar = next(iter(stage_dir.rglob(OLLAMA_TAR)), None)
+            man = next(iter(stage_dir.rglob("manifest.json")), None)
+            if not tar or not man:
+                raise KenvError(f"The builder's output has no {OLLAMA_TAR} / manifest.json. See https://www.kaggle.com/code/{builder}")
+            up = stage_dir / "upload"
+            up.mkdir(exist_ok=True)
+            os.replace(tar, up / OLLAMA_TAR)
+            shutil.copy2(man, up / "manifest.json")
+            keep_stage = True   # if the upload fails the tar stays here, so it is not downloaded twice
+            say(f"[kenv] Uploading {human((up / OLLAMA_TAR).stat().st_size)} to {ds_ref} from this machine ...")
+            upload_dataset(up, ds_ref, cfg["message"], exists=dataset_state(ds_ref) is not None, dir_mode="skip",
+                           license_name="other", description=cfg["dataset"]["description"])
+            keep_stage = False
+            method = "local"
+        wait_dataset_ready(ds_ref, timeout=3600)
+
+        models = status.get("models") or []
+        st = proj.ollama_state()
+        st["dataset"] = {"ref": ds_ref, "models": models, "updated": iso(), "upload_method": method,
+                         "builder": builder, "tar_bytes": status.get("tar_bytes"),
+                         "ollama_version": status.get("ollama_version")}
+        for g in ggufs:
+            st.setdefault("gguf_sources", {})[g["name"]] = g["ref"]
+        proj.save_ollama(st)
+
+        say(c(f"[kenv] Dataset ready: {ds_ref}  (uploaded {'by the kernel' if method == 'kernel' else 'from this machine'})", "32;1"))
+        for m in models:
+            say(f"  {m.get('name', '?'):<40} {human(m.get('size') or 0):>9}   {m.get('parameter_size') or ''} "
+                f"{m.get('quantization') or ''}   ({m.get('source')})")
+        lost = [k for k in known if k not in {m.get("name") for m in models}]
+        if lost and not a.replace:
+            say(c(f"[kenv] Not in the new version any more: {', '.join(lost)}", "33"))
+        say(f"[kenv] Saved in {proj.kdir / OLLAMA_FILE}. https://www.kaggle.com/datasets/{ds_ref}")
+        if method != "kernel":
+            say(c(OLLAMA_SECRETS_HELP.format(builder=builder), "2"))
+            say(c("[kenv] Note: the builder's saved output on Kaggle still holds a copy of the tar until the next "
+                  f"build (or delete the builder: kaggle kernels delete {builder}).", "2"))
+        ended, rc = "clean exit", 0
+        return 0
+    except KeyboardInterrupt:
+        ended, err = "ctrl-c", "cancelled"
+        say("\n[kenv] Stopped waiting. The builder kernel keeps running on Kaggle.")
+        if confirm("Delete the builder kernel now (this stops the build)?"):
+            say(f"[kenv] {'Deleted' if cli_delete(builder) else 'Could NOT delete'} {builder}")
+        else:
+            say(f"  Watch it: https://www.kaggle.com/code/{builder}     Stop it: kaggle kernels delete {builder}")
+        return 130
+    except KenvError as e:
+        err = str(e)
+        raise
+    finally:
+        proj.close_session(ver, sid, ended, time.time())
+        run = {"kind": "ollama-build", "label": f"dataset {slug}", "session": sid, "started": iso(t0),
+               "duration_s": round(time.time() - t0, 1), "status": "ok" if rc == 0 else "failed", "exit_code": rc}
+        if err:
+            run["error"] = scrub(err)[:200]
+        try:
+            CoreStore(proj, ver).update(lambda doc: core_add_runs(doc, [run]))
+        except Exception:
+            pass
+        if not keep_stage:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        elif stage_dir.exists():
+            say(c(f"[kenv] The downloaded tar is kept in {stage_dir / 'upload'}. Retry the upload with:\n"
+                  f"  kaggle datasets {'version' if dataset_state(ds_ref) else 'create'} -p \"{stage_dir / 'upload'}\" -r skip"
+                  " (it needs a dataset-metadata.json - or just run the build again)", "33"))
+
+
+def cmd_ollama_build(a, proj, ver, user):
+    if not a.model:
+        raise KenvError("Name at least one model: kenv ollama dataset build --model qwen2.5-coder:7b\n" + OLLAMA_USAGE)
+    pull = list(dict.fromkeys(norm_model(m) for m in a.model))
+    ds_ref = ollama_dataset_ref(proj, user, a.dataset or a.name)
+    known = ollama_known_models(proj, ds_ref)
+    if not a.replace and not a.force and known and all(m in known for m in pull):
+        say(f"[kenv] {', '.join(pull)} {'is' if len(pull) == 1 else 'are'} already in {ds_ref}. "
+            "Use -f to pull again (e.g. to get an updated tag), or --replace to rebuild with only these models.")
+        return 0
+    if a.replace and known:
+        drop = [k for k in known if k not in pull]
+        if drop and sys.stdin.isatty() and not confirm(f"--replace drops {', '.join(drop)} from {ds_ref}. Continue?"):
+            raise KenvError("Cancelled.")
+    return run_ollama_build(proj, ver, user, ds_ref, pull, [], a)
+
+
+def cmd_ollama_add_gguf(a, proj, ver, user):
+    if len(a.args) < 3 or not a.name:
+        raise KenvError("Usage: kenv ollama dataset add-gguf <file.gguf> --name <model>")
+    f = Path(a.args[2]).expanduser().resolve()
+    if not f.is_file():
+        raise KenvError(f"Not a file: {f}")
+    with open(f, "rb") as fh:
+        if fh.read(4) != GGUF_MAGIC:
+            raise KenvError(f"{f.name} is not a GGUF file (it does not start with the GGUF magic bytes).")
+    name = norm_model(a.name)
+    ds_ref = ollama_dataset_ref(proj, user, a.dataset)
+    fname = re.sub(r"[^A-Za-z0-9._-]+", "_", f.name)
+    if not fname.lower().endswith(".gguf"):
+        fname += ".gguf"
+    gslug = ollama_slug(f"{ds_ref.split('/', 1)[1]}-gguf-{name}")
+    gref = f"{user}/{gslug}"
+    try:  # next to the file, so a hard link works (no copy of a multi-GB file)
+        stage = Path(tempfile.mkdtemp(prefix=".kenv-gguf-", dir=str(f.parent)))
+    except OSError:
+        stage = Path(tempfile.mkdtemp(prefix="gguf-", dir=str(proj.kdir)))
+    try:
+        try:
+            os.link(f, stage / fname)
+        except OSError:
+            free = shutil.disk_usage(stage).free
+            if free < f.stat().st_size * 1.05:
+                raise KenvError(f"Cannot link {f.name} for the upload and there is no room to copy it ({human(free)} free).")
+            say(f"[kenv] Copying {f.name} ({human(f.stat().st_size)}) for the upload (a hard link was not possible) ...")
+            shutil.copy2(f, stage / fname)
+        (stage / "Modelfile").write_text(
+            "# Generated by `kenv ollama dataset add-gguf`. The builder kernel runs: ollama create <name> -f Modelfile\n"
+            "# Ollama takes the chat template from the GGUF's metadata when the file has one.\n"
+            f"FROM ./{fname}\n", encoding="utf-8")
+        say(f"[kenv] Uploading {f.name} ({human(f.stat().st_size)}) + a generated Modelfile as the private dataset {gref} ...")
+        upload_dataset(stage, gref, f"kenv: {name}", dir_mode="skip", license_name="other",
+                       description=f"GGUF source of the Ollama model {name}, uploaded by kenv. Imported into {ds_ref}.")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    wait_dataset_ready(gref, timeout=3600)
+    say(f"[kenv] Importing it as {name} into {ds_ref} ...")
+    return run_ollama_build(proj, ver, user, ds_ref, [], [{"name": name, "ref": gref, "file": fname}], a)
+
+
+def cmd_ollama_show(proj):
+    d = proj.ollama_state().get("dataset") or {}
+    if not d.get("ref"):
+        say("No models dataset yet. Build one with: kenv ollama dataset build --model qwen2.5-coder:7b")
+        return 0
+    say(f"  Dataset : {c(d['ref'], '1')}   https://www.kaggle.com/datasets/{d['ref']}")
+    say(f"  Updated : {d.get('updated', '?')}  (uploaded {'by the kernel' if d.get('upload_method') == 'kernel' else 'from this machine'}"
+        f", ollama {d.get('ollama_version') or '?'}, tar {human(d.get('tar_bytes') or 0)})")
+    for m in d.get("models", []):
+        say(f"  {m.get('name', '?'):<40} {human(m.get('size') or 0):>9}   {m.get('parameter_size') or ''} {m.get('quantization') or ''}")
+    return 0
+
+
+# ---- Phase B: `kenv ollama serve`, a disposable GPU dev session
+#
+# The kernel unpacks the models dataset, runs Ollama on 0.0.0.0:11434 and a cloudflared quick tunnel in front of it.
+# Kaggle only hands out a kernel's log once the kernel has finished, so the tunnel URL comes back through the relay
+# (like the Jupyter URL of a kenv session). This terminal then sends a heartbeat every minute: when it stops (Ctrl-C,
+# closed terminal, kill -9) the kernel is deleted, or stops itself idle_min minutes later.
+
+# key -> (Kaggle accelerator id, label). Kaggle's T4 machine always has two T4s, so t4 and t4x2 are the same machine.
+OLLAMA_GPUS = {"t4": ("NvidiaTeslaT4", "GPU T4 x2"), "t4x2": ("NvidiaTeslaT4", "GPU T4 x2"),
+               "p100": ("NvidiaTeslaP100", "GPU P100"), "l4": ("NvidiaL4", "GPU L4")}
+OLLAMA_CTX_DEFAULT = 16384
+OLLAMA_KEEP_ALIVE = "-1"      # keep the model in VRAM for the whole session: the session itself is what stops
+OLLAMA_MAX_HOURS = 8          # same cap as a kenv session; Kaggle's own limit for a GPU session is longer
+OLLAMA_BEAT = 60
+
+
+def ollama_send(topic, build, **m):
+    """A message from this machine to the serve kernel (heartbeat or command). -> True when the relay took it."""
+    body = json.dumps(dict(m, kenv_ollama=build, t=time.time(), **{"from": "local"})).encode()
+    try:
+        with http(f"{RELAY}/{topic}", data=body, timeout=15) as r:
+            r.read()
+        return True
+    except Exception:
+        return False
+
+
+def ollama_inbox(topic, build):
+    return [m for m in relay_messages(topic) if m.get("kenv_ollama") == build and m.get("from") != "local"]
+
+
+def ollama_tags(url, tries=6):
+    """GET <url>/api/tags from this machine -> model names."""
+    last = None
+    for _ in range(tries):
+        try:
+            with http(url.rstrip("/") + "/api/tags", timeout=20) as r:
+                return [m.get("name") for m in json.loads(r.read() or b"{}").get("models", [])]
+        except Exception as e:  # a fresh quick tunnel's DNS can take a moment to reach your resolver
+            last = e
+            time.sleep(5)
+    raise KenvError(f"{url}/api/tags did not answer from this machine ({last})")
+
+
+def wait_ollama_ready(ref, topic, build, timeout, proj, ver, sid):
+    """Follow the serve kernel's progress until it publishes its tunnel URL. -> the 'ready' message"""
+    t0, last, n = time.time(), None, 0
+    while True:
+        msgs = ollama_inbox(topic, build)
+        for m in msgs:
+            if m.get("stage") in ("ready", "failed", "stopped"):
+                if m["stage"] == "ready":
+                    return m
+                raise KenvError(f"The Ollama session failed on Kaggle: {m.get('msg')}")
+        if msgs:
+            m = msgs[-1]
+            line = f"{m.get('stage')}" + (f": {m['msg']}" if m.get("msg") else "")
+            if line != last:
+                say(f"[kenv] kernel {dur(time.time() - t0):>6}  {line}")
+                last = line
+        n += 1
+        if n % 5 == 0:
+            proj.touch_session(ver, sid)
+            out = builder_status(ref)
+            if any(w in out for w in ("error", "cancel", "complete")):
+                show_kernel_log(ref)
+                raise KenvError(f"The kernel stopped before Ollama came online ({out}).\n"
+                                "Is internet enabled for your account (phone-verified), and is GPU quota left this week?")
+        if time.time() - t0 > timeout:
+            raise KenvError(f"No tunnel URL within {timeout // 60} minutes (last step: {last or 'kernel still queued'}). "
+                            f"Check https://www.kaggle.com/code/{ref}  (--startup <sec> waits longer)")
+        time.sleep(6)
+
+
+def print_ollama_ready(m, model, ctx, gpu_label):
+    url = m["url"]
+    vram = (m.get("vram") or {}).get("size_vram")
+    gpus = ", ".join(g.get("name", "?") for g in m.get("gpus") or []) or gpu_label
+    say(c(f"[kenv] Ollama is online on Kaggle  ({gpus}, ollama {m.get('ollama_version') or '?'})", "32;1"))
+    if not m.get("from_dataset"):
+        say(c("[kenv] The models were downloaded in this session (no models dataset attached). "
+              "Store them once with: kenv ollama dataset build --model " + model, "33"))
+    say()
+    say(f"  URL      : {c(url, '1')}")
+    say(f"  Model    : {model}" + (f"   ({human(vram)} in GPU memory)" if vram else ""))
+    say(f"  Context  : {ctx} tokens")
+    say()
+    say("  Cline (VS Code) -> Settings -> API Configuration:")
+    say("    API Provider          : Ollama")
+    say(f"    Use custom base URL   : {url}")
+    say(f"    Model                 : {model}")
+    say(f"    Model context window  : {ctx}   (Cline sends this as num_ctx; keep it equal to --ctx)")
+    say()
+    say(c("  Anyone who has this URL can use this Ollama server - it has no password. Do not paste it anywhere public.", "33"))
+
+
+def cmd_ollama_serve(a, proj, ver, user):
+    gkey = (a.ollama_gpu or "t4").lower()
+    if gkey not in OLLAMA_GPUS:
+        raise KenvError(f"--gpu takes {', '.join(OLLAMA_GPUS)} (an Ollama session always needs a GPU)")
+    gpu_id, gpu_label = OLLAMA_GPUS[gkey]
+    ctx = a.ctx or OLLAMA_CTX_DEFAULT
+    if not 2048 <= ctx <= 262144:
+        raise KenvError("--ctx is a number of tokens between 2048 and 262144, e.g. --ctx 16384")
+    require_relay()
+
+    ds_ref = ollama_dataset_ref(proj, user, a.dataset)
+    known = ollama_known_models(proj, ds_ref)
+    ds_status = dataset_state(ds_ref)
+    if ds_status is None:
+        say(c(f"[kenv] The models dataset {ds_ref} was not found: this session downloads the model with `ollama pull` "
+              "instead (slower to start). Store it once with: kenv ollama dataset build --model <name>", "33"))
+        ds_ref, known = None, []
+    elif "ready" not in ds_status:
+        wait_dataset_ready(ds_ref)
+    models = list(dict.fromkeys(norm_model(m) for m in (a.model or []))) or known[:1]
+    if not models:
+        raise KenvError("Name the model to serve: kenv ollama serve --model qwen2.5-coder:7b")
+    if ds_ref and known and not a.pull:
+        missing = [m for m in models if m not in known]
+        if missing:
+            raise KenvError(f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} not in the models dataset {ds_ref} "
+                            f"(it has: {', '.join(known)}).\n  Add it: kenv ollama dataset build --model {missing[0]}\n"
+                            f"  Or download it in this session only: kenv ollama serve --model {missing[0]} --pull")
+
+    banner()
+    watch = QuotaWatch()
+    watch.active = lambda: True   # the whole session runs on a GPU
+    quota_register(proj)
+    quota_start_check(watch)
+
+    name = sanitize(a.name) if a.name else sanitize(f"ollama-{proj.kname}")
+    sid, build, idle = secrets.token_hex(4), secrets.token_hex(6), a.idle or 20
+    extra = {"kind": "ollama", "sid": sid, "version": ver, "ollama_project": str(proj.root)}
+    with Owner(name, gpu_id, idle, a.startup, extra=extra) as o:
+        topic = o.ep.topic
+        ref = ref_for(o.user, name, 1)
+        cfg = {"build": build, "relay": RELAY, "topic": topic, "dataset": ds_ref, "models": models, "pull": bool(a.pull),
+               "ctx": ctx, "keep_alive": OLLAMA_KEEP_ALIVE, "idle_min": idle, "max_hours": OLLAMA_MAX_HOURS}
+        src = OLLAMA_SERVE_SRC.replace("__CFG__", base64.b64encode(json.dumps(cfg).encode()).decode())
+        st = load_state(name)
+        st["refs"].append(ref)   # recorded BEFORE pushing, so an interrupt mid-push still deletes the kernel
+        save_state(st)
+        proj.open_session(ver, sid, name, idle, gpu_id, kind="ollama-serve")
+
+        def on_end(exc, reason, end_ts):
+            ollama_send(topic, build, cmd="stop")   # the kernel also stops itself if the delete below fails
+            if reason:
+                how = reason
+            elif isinstance(exc, KeyboardInterrupt):
+                how = "ctrl-c"
+            elif isinstance(exc, SystemExit) and isinstance(exc.code, int) and exc.code > 128:
+                how = "terminal closed"
+            elif exc is None or (isinstance(exc, SystemExit) and exc.code in (0, None)):
+                how = "clean exit"
+            else:
+                how = "unexpected"
+            proj.close_session(ver, sid, how, end_ts)
+            s = proj.ollama_state()
+            if (s.get("serve") or {}).get("sid") == sid:   # the URL is dead now: never leave it in .kenv
+                s["serve"].update(url=None, ended=iso(end_ts), ended_by=how)
+                proj.save_ollama(s)
+
+        o.on_end = on_end
+        say(f"[kenv] Session  : {c(name, '1')}  ({gpu_label}, internet on)")
+        say(f"[kenv] Model    : {', '.join(models)}" + (f"  from {ds_ref}" if ds_ref else "  (ollama pull on the kernel)"))
+        say(f"[kenv] Context  : {ctx} tokens, flash attention on, KV cache q8_0")
+        say(f"[kenv] Pushing {ref} ...")
+        push_kernel(ref, None, gpu_id, [ds_ref] if ds_ref else [], src=src)
+        say("[kenv] Waiting for Kaggle (queue + GPU boot + Ollama install + model load, usually 3-6 min) ...")
+        ready = wait_ollama_ready(ref, topic, build, a.startup, proj, ver, sid)
+        url = ready["url"]
+
+        s = proj.ollama_state()
+        s["serve"] = {"url": url, "model": models[0], "models": models, "ctx": ctx, "gpu": gkey, "kernel": ref,
+                      "session": name, "sid": sid, "version": ver, "started": iso(), "dataset": ds_ref}
+        proj.save_ollama(s)
+        print_ollama_ready(ready, models[0], ctx, gpu_label)
+        try:
+            names = ollama_tags(url)
+            say(c(f"  GET /api/tags from this machine: OK ({', '.join(names) or 'no models'})", "32"))
+        except KenvError as e:
+            say(c(f"  {e}. The kernel reached it itself: {'yes' if ready.get('reachable') else 'no'}. "
+                  "Try again in a minute.", "33"))
+        say()
+        say(c(f"[kenv] {quota_line(quota_status())}", "2"))
+        say(c(f"[kenv] Saved in {proj.kdir / OLLAMA_FILE}. Keep this terminal open: Ctrl-C (or closing it) stops the "
+              "session and deletes the kernel. An idle GPU session still uses your weekly quota.", "2"))
+
+        seen, last_line = len(ollama_inbox(topic, build)), None
+        while True:
+            time.sleep(OLLAMA_BEAT)
+            ollama_send(topic, build, beat=True)
+            proj.touch_session(ver, sid)
+            watch.check()
+            msgs = ollama_inbox(topic, build)
+            new, seen = msgs[seen:], len(msgs)
+            for m in new:
+                if m.get("stage") == "ready" and m.get("url") and m["url"] != url:
+                    url = m["url"]
+                    s = proj.ollama_state()
+                    s.setdefault("serve", {})["url"] = url
+                    proj.save_ollama(s)
+                    say(c(f"\n[kenv] The tunnel was reopened with a NEW URL: {url}  - update it in Cline.", "33;1"))
+                if m.get("stage") in ("stopped", "failed"):
+                    say(c(f"\n[kenv] The kernel stopped: {m.get('msg')}", "33"))
+                    return 0
+            run = [m for m in msgs if m.get("stage") == "running"]
+            if run:
+                r = run[-1]
+                lr = r.get("last_request")
+                if r.get("requests", 0) != last_line:   # one line per change, not per minute
+                    last_line = r.get("requests", 0)
+                    say(c(f"[kenv] {time.strftime('%H:%M')}  {last_line} model request(s) so far, last {ago(lr) if lr else '-'}", "2"))
+            if seen and time.time() - max((m.get("t") or 0) for m in msgs) > 5 * 60:
+                out = builder_status(ref)
+                if any(w in out for w in ("error", "cancel", "complete")):
+                    say(c(f"\n[kenv] The kernel is no longer running ({out}).", "33"))
+                    return 0
+
+
+def cmd_ollama(a):
+    args = [x.lower() if i < 2 else x for i, x in enumerate(a.args)]
+    if args[:1] == ["serve"]:
+        require_cli()
+        user = get_username()
+        proj, ver = ollama_project()
+        return cmd_ollama_serve(a, proj, ver, user)
+    if args[:1] != ["dataset"]:
+        raise KenvError(OLLAMA_USAGE)   # status / url / stop ... come with Phase C
+    sub = args[1] if len(args) > 1 else "show"
+    if sub not in ("show", "build", "add-gguf"):
+        raise KenvError(OLLAMA_USAGE)
+    if sub == "show":
+        return cmd_ollama_show(current_project())
+    require_cli()
+    user = get_username()
+    proj, ver = ollama_project()
+    a.args = args
+    if sub == "build":
+        return cmd_ollama_build(a, proj, ver, user)
+    return cmd_ollama_add_gguf(a, proj, ver, user)
+
+
 HELP = """\
 {banner}
 USAGE
@@ -9028,6 +10224,26 @@ LAZY LOCAL ACCESS   (Phase 6, EXPERIMENTAL, off by default)
   * Writes never go to your machine; they land in the kernel's project folder and come back with the normal sync.
   * A real mount (sshfs/FUSE) is not used: Kaggle kernels are assumed not to allow FUSE.
 
+OLLAMA   (models stored once as a private Kaggle dataset, so no dev session downloads them again)
+  kenv ollama dataset build --model qwen2.5-coder:7b [--model ...] [--name ollama-models]
+                               a CPU builder kernel installs Ollama, pulls the models, packs ollama_models.tar +
+                               manifest.json and uploads them as a PRIVATE dataset. If the dataset exists, it adds a
+                               new VERSION that keeps the models already in it (--replace: only these models).
+                               --upload auto (default): from the kernel when the Kaggle Secrets KAGGLE_USERNAME +
+                               KAGGLE_KEY are attached to the builder, else it downloads the tar and uploads it from
+                               here.  --upload kernel | local forces one way.   -f pulls models that are already in it
+  kenv ollama dataset add-gguf <file.gguf> --name <model>    upload a local GGUF with a generated Modelfile and
+                               import it into the models dataset          [--dataset <name>]
+  kenv ollama dataset          the dataset and models saved in .kenv/ollama.json
+  kenv ollama serve [--model qwen2.5-coder:7b] [--gpu t4|t4x2|p100|l4] [--ctx 16384]
+                               a GPU dev session: Ollama on Kaggle behind a cloudflared tunnel, models from the
+                               dataset (no download). Prints the URL and the Cline settings and saves the URL in
+                               .kenv/ollama.json. Keep the terminal open; Ctrl-C deletes the kernel.
+                               --pull  allow a model that is not in the dataset   --dataset <name>  another one
+                               --idle <min>  the kernel stops this long after this terminal is gone (default 20)
+  * The builder kernel (<you>/ollama-kenv-builder) is kept between builds so attached secrets stay attached;
+    it is CPU-only and stops by itself. `kenv --sweep` does not delete it.
+
 SETUP & CLEANUP
   kenv --cred                  check OS, packages and Kaggle credentials (shows how to fix them)
   kenv --sweep                 delete leftover kenv-* kernels (after kill -9 / power loss)
@@ -9042,6 +10258,9 @@ OPTIONS
   --tail  --grep <re>  --since <time>  --errors      log options (kenv logs)         -d, --delete   remove a tag
   --lazy-local  --tunnel <cloudflared|ngrok>  (init)    --undo  --recover  --staged  (unclip)
   -uri <version>  --port <n>  --no-open  (ui)
+  --model <name>  --upload auto|kernel|local  --replace  --dataset <name>  (ollama dataset)
+  --gpu t4|t4x2|p100|l4  --ctx <tokens>  --pull  (ollama serve)
+  --verbose           print every kaggle CLI command before it runs
   --idle <min>        stop the kernel after this many minutes with no activity (default 20)
   --startup <sec>     how long to wait for the kernel to come online (default 900)
 
@@ -9095,6 +10314,14 @@ def build_parser():
     ap.add_argument("-uri", "--uri", dest="uri")                          # kenv ui -uri kv:<id>  (one version only)
     ap.add_argument("--port", type=int)                                   # kenv ui --port N
     ap.add_argument("--no-open", action="store_true", dest="no_open")     # kenv ui --no-open
+    ap.add_argument("--model", action="append")                           # kenv ollama dataset build --model X [--model Y]
+    ap.add_argument("--upload")                                           # kenv ollama dataset build --upload auto|kernel|local
+    ap.add_argument("--dataset")                                          # kenv ollama dataset add-gguf ... --dataset <name>
+    ap.add_argument("--replace", action="store_true")                     # kenv ollama dataset build --replace
+    ap.add_argument("--ollama-gpu", dest="ollama_gpu")                    # kenv ollama serve --gpu t4  (main() renames --gpu)
+    ap.add_argument("--ctx", type=int)                                    # kenv ollama serve --ctx 16384
+    ap.add_argument("--pull", action="store_true")                        # kenv ollama serve --pull: model not in the dataset
+    ap.add_argument("--verbose", action="store_true")                     # print every kaggle CLI command first
     ap.add_argument("--url", action="store_true")
     ap.add_argument("--cred", action="store_true")
     ap.add_argument("--sweep", action="store_true")
@@ -9137,11 +10364,15 @@ def main():
     head, tail = split_passthrough(sys.argv[1:])
     if "convert" in head:  # `--to` means "output folder" elsewhere; for convert it names the target format
         head = ["--to-fmt" if t == "--to" else ("--to-fmt=" + t[5:] if t.startswith("--to=") else t) for t in head]
+    if "ollama" in head[:2]:  # `--gpu` is a yes/no flag for init; for ollama it takes t4 / p100 ...
+        head = ["--ollama-gpu" if t == "--gpu" else ("--ollama-gpu=" + t[6:] if t.startswith("--gpu=") else t) for t in head]
     ap = build_parser()
     try:
         a = ap.parse_intermixed_args(head)  # `kenv tag --delete x`, `kenv logs v2 --tail`: flags may sit anywhere
     except TypeError:
         a = ap.parse_args(head)
+    global VERBOSE
+    VERBOSE = bool(a.verbose)
     cmd = a.command
     if cmd and cmd.lower().startswith("kenv."):  # kenv.time_start typed as in code
         cmd = cmd[5:]
@@ -9180,7 +10411,7 @@ def main():
                  "doctor": cmd_doctor, "export": cmd_export, "import": cmd_import, "convert": cmd_convert,
                  "quota": cmd_quota, "deps": cmd_deps, "rebuild": cmd_rebuild,
                  "secret-scan": cmd_secret_scan, "secret-hook": cmd_secret_hook, "scan": cmd_scan,
-                 "clip": cmd_clip, "unclip": cmd_unclip, "ui": cmd_ui}
+                 "clip": cmd_clip, "unclip": cmd_unclip, "ui": cmd_ui, "ollama": cmd_ollama}
         if cmd and cmd.lower().replace("-", "_") in ("time_start", "time_end", "time_output"):
             return cmd_time(a, cmd.lower().replace("-", "_")[5:])
         if cmd == "run":

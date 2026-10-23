@@ -21,13 +21,14 @@ kenv starts a Kaggle kernel on demand, gives you a Jupyter URL for your local no
 6. [Verify the setup](#verify-the-setup)
 7. [Quick start](#quick-start)
 8. [Feature walkthroughs](#feature-walkthroughs)
-9. [Command reference](#command-reference)
-10. [Using kenv from code](#using-kenv-from-code)
-11. [The dashboard (`kenv ui`)](#the-dashboard-kenv-ui)
-12. [Configuration](#configuration)
-13. [Updating and uninstalling](#updating-and-uninstalling)
-14. [Troubleshooting](#troubleshooting)
-15. [Notes and limits](#notes-and-limits)
+9. [Ollama models dataset](#ollama-models-dataset)
+10. [Command reference](#command-reference)
+11. [Using kenv from code](#using-kenv-from-code)
+12. [The dashboard (`kenv ui`)](#the-dashboard-kenv-ui)
+13. [Configuration](#configuration)
+14. [Updating and uninstalling](#updating-and-uninstalling)
+15. [Troubleshooting](#troubleshooting)
+16. [Notes and limits](#notes-and-limits)
 
 ---
 
@@ -1075,6 +1076,53 @@ kenv logs --errors          # see what went wrong
 
 ---
 
+## Ollama models dataset
+
+Store Ollama models once as a **private Kaggle dataset**, so a Kaggle dev session never downloads them again.
+
+```bash
+kenv ollama dataset build --model qwen2.5-coder:7b              # creates <you>/ollama-models
+kenv ollama dataset build --model llama3.2:3b                   # adds a NEW VERSION that keeps qwen2.5-coder
+kenv ollama dataset add-gguf ./my-model.gguf --name my-model    # import a local GGUF (a Modelfile is generated)
+kenv ollama dataset                                             # what is in it (from .kenv/ollama.json)
+```
+
+How a build works:
+
+1. kenv pushes a CPU-only, internet-on builder kernel (`<you>/ollama-kenv-builder`). It installs `zstd`, `pciutils` and Ollama, runs `ollama serve` with `OLLAMA_MODELS=/kaggle/working/models`, and pulls each model.
+2. It packs the models folder into `ollama_models.tar` and writes `manifest.json` (models, sizes, quantization).
+3. It uploads both as a private dataset. If the dataset already exists, the builder attaches it, unpacks the models already in it, and uploads a new version with everything (a Kaggle dataset version replaces all files).
+4. The dataset slug and model list are saved in `.kenv/ollama.json`, and the build is logged as a CPU session and a run in `core.toml`.
+
+**Where the upload happens** (`--upload auto`, the default):
+
+| Method | When | Trade-off |
+|---|---|---|
+| From the kernel | The Kaggle Secrets `KAGGLE_USERNAME` + `KAGGLE_KEY` are attached to the builder kernel | Fast (Kaggle to Kaggle), the tar never touches your PC. Needs a one-time secret setup in the browser, and your API key is readable by code in that kernel. |
+| Via this machine (fallback) | No secrets attached | Nothing to set up, but kenv downloads the whole tar (GBs) and uploads it again from your connection. |
+
+To enable the in-kernel upload, open `https://www.kaggle.com/code/<you>/ollama-kenv-builder/edit`, go to **Add-ons → Secrets**, add `KAGGLE_USERNAME` and `KAGGLE_KEY`, attach them to the notebook, and run the build again. kenv keeps this one builder kernel between builds (`kenv --sweep` leaves it alone) so the attachment stays. `--upload kernel` or `--upload local` forces one way. `--verbose` prints every kaggle command.
+
+Other options: `--name <dataset>` (default `ollama-models`), `--replace` (a version with only the listed models), `-f` (pull models that are already in the dataset again).
+
+### Dev session for Cline: `kenv ollama serve`
+
+```bash
+kenv ollama serve --model qwen2.5-coder:7b --gpu t4 --ctx 16384
+```
+
+kenv pushes a GPU kernel with the models dataset attached, unpacks the models (no download), and starts `ollama serve` with `OLLAMA_HOST=0.0.0.0`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_KEEP_ALIVE=-1` and your context length. It loads the model into GPU memory, then opens a cloudflared quick tunnel. When the URL is up, kenv prints it with the Cline settings, tests `GET /api/tags` from your machine, saves it in `.kenv/ollama.json` and shows your GPU hours this week.
+
+In Cline: **API Provider** Ollama, tick **Use custom base URL** and paste the URL, pick the model, and set the **context window** to the same number as `--ctx`.
+
+- Keep the terminal open. Ctrl-C or closing it deletes the kernel and clears the URL from `.kenv/ollama.json`. If this machine disappears (sleep, kill -9), the kernel stops itself `--idle` minutes later (default 20). Sessions are capped at 8 hours.
+- **Anyone with the URL can use the server**: it has no password. Do not share or commit it.
+- `--gpu t4` and `t4x2` are the same Kaggle machine (two T4s). `p100` and `l4` depend on what Kaggle offers your account.
+- A model that is not in the dataset stops with a clear message before any GPU time is used. `--pull` downloads it in that session only. If the dataset does not exist at all, the session falls back to `ollama pull` and says so.
+- The URL reaches you through the same relay as kenv sessions, because Kaggle only shows a kernel's log after it finishes.
+
+---
+
 ## Command reference
 
 Commands are ordered from basic to advanced.
@@ -1183,7 +1231,7 @@ Run `kenv shim` to write `kenv_shim.py` into the project.
 
 ## The dashboard (`kenv ui`)
 
-`kenv ui` opens a read-only dashboard in your browser with: versions, branches and tags; the session timeline; run history and metrics; RAM, VRAM, CPU, disk and runtime charts; the I/O map (sizes and hashes); the dependency lock; logs with search; diffs between versions; and the GPU quota estimate.
+`kenv ui` opens a read-only dashboard in your browser with: versions, branches and tags; the session timeline; run history and metrics; RAM, VRAM, CPU, disk and runtime charts; the I/O map (sizes and hashes); the dependency lock; logs with search; diffs between versions; the GPU quota estimate; and the Ollama models dataset with its build history. A version rail keeps the selected version in view on every version page, and the theme follows your OS or can be set to light or dark.
 
 ```bash
 kenv ui                      # open the dashboard
@@ -1208,9 +1256,9 @@ The launchers in [Installation](#installation) set `KENV_UI_DIR` to the bundled 
 **Rebuilding the dashboard yourself** (needs Node.js 18+; `kenv.py` itself stays stdlib-only):
 
 ```bash
-cd kenv_phase5_ui/kenv_ui_src
+cd kenv_ui_src
 npm install
-npm run build        # writes ../kenv_ui (index.html, app.js, app.css)
+npm run build        # writes ../kenv_ui (index.html, app.js, app.css, logo.svg)
 ```
 
 ---

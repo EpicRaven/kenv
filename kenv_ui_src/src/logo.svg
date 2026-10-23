@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#0e90b8"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#46a6c9"/><stop offset="1" stop-color="#1d4a6b"/>
+    </linearGradient>
+    <linearGradient id="tail" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#1e3a8a"/>
+    </linearGradient>
+    <clipPath id="tile"><rect width="512" height="512" rx="112"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <circle cx="420" cy="90" r="150" fill="#fff" opacity=".13"/>
+    <!-- tail feathers -->
+    <path d="M20 520C34 430 92 392 150 400L170 470Z" fill="url(#tail)"/>
+    <path d="M60 530C86 452 140 424 190 436L200 500Z" fill="#11151c"/>
+    <!-- body -->
+    <path d="M70 512C58 400 130 330 238 330S400 380 440 512Z" fill="#11151c"/>
+    <!-- white chest -->
+    <path d="M260 512C250 440 290 372 360 372S452 440 452 512Z" fill="#f8fafc"/>
+    <!-- wing patch -->
+    <path d="M118 430C110 388 150 360 206 372 216 420 176 452 118 430Z" fill="#f8fafc"/>
+    <path d="M96 470C92 440 120 424 150 432 150 462 126 480 96 470Z" fill="url(#sheen)"/>
+    <!-- head tuft -->
+    <path d="M118 130C96 98 108 70 136 58 134 82 146 98 164 108Z" fill="#11151c"/>
+    <!-- head -->
+    <circle cx="232" cy="214" r="146" fill="#11151c"/>
+    <path d="M110 172C140 104 228 78 304 100 240 108 176 136 140 206Z" fill="url(#sheen)" opacity=".95"/>
+    <!-- beak -->
+    <path d="M338 176C384 170 446 196 486 242 438 262 376 272 334 262Z" fill="#2a313c"/>
+    <path d="M346 186C390 184 436 204 468 232 430 220 384 210 346 206Z" fill="#4b5563"/>
+    <path d="M338 246C384 250 430 248 470 240" fill="none" stroke="#11151c" stroke-width="6" stroke-linecap="round"/>
+    <!-- eye -->
+    <circle cx="286" cy="190" r="52" fill="#fff"/>
+    <circle cx="300" cy="196" r="30" fill="#11151c"/>
+    <circle cx="311" cy="184" r="11" fill="#fff"/>
+    <circle cx="294" cy="208" r="5" fill="#fff"/>
+    <path d="M234 150Q282 118 330 142" fill="none" stroke="#11151c" stroke-width="16" stroke-linecap="round"/>
+    <!-- blush -->
+    <ellipse cx="262" cy="278" rx="22" ry="13" fill="#ff8fa3" opacity=".5"/>
+  </g>
+</svg>
