@@ -1,6 +1,6 @@
 # kenv
 
-**Disposable Kaggle kernels for your terminal.** &nbsp; *By EpicRaven* &nbsp; · &nbsp; Version 1.6.0
+**Disposable Kaggle kernels for your terminal.** &nbsp; *By EpicRaven* &nbsp; · &nbsp; Version 1.7.0
 
 kenv starts a Kaggle kernel on demand, gives you a Jupyter URL for your local notebook (VS Code, Cursor), runs your scripts on Kaggle's CPU or GPU, and pulls the results back into your own project folder. When you are done, the kernel is **always deleted** (on `exit`, Ctrl-C, closing the terminal, or `kill`).
 
@@ -21,7 +21,7 @@ kenv starts a Kaggle kernel on demand, gives you a Jupyter URL for your local no
 6. [Verify the setup](#verify-the-setup)
 7. [Quick start](#quick-start)
 8. [Feature walkthroughs](#feature-walkthroughs)
-9. [Ollama models dataset](#ollama-models-dataset)
+9. [Ollama on Kaggle (models dataset and dev session)](#ollama-models-dataset)
 10. [Command reference](#command-reference)
 11. [Using kenv from code](#using-kenv-from-code)
 12. [The dashboard (`kenv ui`)](#the-dashboard-kenv-ui)
@@ -62,7 +62,8 @@ Kaggle gives free CPU and GPU time, but using it from a laptop normally means up
 | **In-code API** | `import kenv` on the kernel: `kenv.cli(...)`, `kenv.metric(...)`, `kenv.log(...)`, `kenv.timed(...)`. |
 | **Shim** | `from kenv_shim import kenv` keeps your code working where kenv does not exist (CI, GitHub, a teammate's laptop). |
 | **Clip / unclip** | Comment out every kenv statement before sharing code, and restore them afterwards. |
-| **Dashboard** | `kenv ui` opens a local, read-only browser dashboard: versions, timeline, metrics, resource charts, I/O map, dependency lock, logs and diffs. |
+| **Dashboard** | `kenv ui` opens a local, read-only browser dashboard: versions, timeline, metrics, resource charts, I/O map, dependency lock, logs, diffs, GPU quota and the Ollama page. |
+| **Ollama on Kaggle** | `kenv ollama dataset build` stores Ollama models once as a private dataset; `kenv ollama serve` runs them on a Kaggle GPU behind a tunnel URL for Cline and similar tools. |
 | **Lazy local access** *(experimental)* | `kenv init --lazy-local` lets the kernel read heavy files from your machine on demand through a tunnel, instead of uploading them. |
 
 ---
@@ -79,7 +80,7 @@ Kaggle gives free CPU and GPU time, but using it from a laptop normally means up
 | **Node.js 18+** | *Optional.* Only needed if you want to build the dashboard yourself. |
 | **VS Code / Cursor + Jupyter extension** | *Optional.* To use a session as a notebook kernel. |
 
-Get the project files (the folder must contain `kenv.py` and `kenv_phase5_ui/`):
+Get the project files (the folder must contain `kenv.py` and `kenv_ui/`):
 
 ```bash
 git clone https://github.com/EpicRaven/kenv.git
@@ -92,9 +93,9 @@ Run every install command below from inside that folder.
 
 ## Installation
 
-kenv is installed by copying `kenv.py` and the dashboard folder to a permanent location and adding a small launcher named `kenv` to your `PATH`.
+kenv is installed by copying `kenv.py` and the `kenv_ui/` dashboard folder to a permanent location and adding a small launcher named `kenv` to your `PATH`. kenv finds a `kenv_ui/` folder next to `kenv.py` by itself, so the launcher only runs Python.
 
-> **Important:** the launchers below set `KENV_UI_DIR`. kenv looks for the dashboard in a folder named `kenv_ui` *next to* `kenv.py`, but this project ships it as `kenv_phase5_ui/kenv_ui/`. Without `KENV_UI_DIR`, `kenv ui` reports that the dashboard files were not found.
+> **Prefer VS Code?** Install the extension instead (or as well): **Extensions → ⋯ → Install from VSIX…** and pick `kenv-vscode-<version>.vsix`. It bundles `kenv.py` and the dashboard, so the steps below are only needed for the `kenv` command in a terminal. You still need Python, the Kaggle CLI and [Kaggle credentials](#kaggle-credentials).
 
 ### Linux
 
@@ -112,25 +113,26 @@ sudo apt install pipx && pipx ensurepath
 pipx install kaggle
 ```
 
-**2. Install kenv**
+**2. Install kenv** (run from the project folder, which contains `kenv.py` and `kenv_ui/`)
 
 ```bash
 mkdir -p ~/.local/share/kenv ~/.local/bin
-cp -r kenv.py kenv_phase5_ui ~/.local/share/kenv/
+cp kenv.py ~/.local/share/kenv/
+cp -r kenv_ui ~/.local/share/kenv/
 chmod +x ~/.local/share/kenv/kenv.py
 
 cat > ~/.local/bin/kenv << 'EOF'
 #!/usr/bin/env bash
-export KENV_UI_DIR="${KENV_UI_DIR:-$HOME/.local/share/kenv/kenv_phase5_ui/kenv_ui}"
 exec python3 "$HOME/.local/share/kenv/kenv.py" "$@"
 EOF
 chmod +x ~/.local/bin/kenv
 
-grep -q '.local/bin' ~/.zshrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc
+grep -q '.local/bin' ~/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+kenv --version
 ```
 
-Using bash instead of zsh? Replace `~/.zshrc` with `~/.bashrc` in the last two lines.
+Using zsh? Replace `~/.bashrc` with `~/.zshrc` in the last lines.
 
 **3.** Continue with [Kaggle credentials](#kaggle-credentials).
 
@@ -154,18 +156,19 @@ pipx install kaggle
 
 ```bash
 mkdir -p ~/.local/share/kenv ~/.local/bin
-cp -r kenv.py kenv_phase5_ui ~/.local/share/kenv/
+cp kenv.py ~/.local/share/kenv/
+cp -r kenv_ui ~/.local/share/kenv/
 chmod +x ~/.local/share/kenv/kenv.py
 
 cat > ~/.local/bin/kenv << 'EOF'
 #!/usr/bin/env bash
-export KENV_UI_DIR="${KENV_UI_DIR:-$HOME/.local/share/kenv/kenv_phase5_ui/kenv_ui}"
 exec python3 "$HOME/.local/share/kenv/kenv.py" "$@"
 EOF
 chmod +x ~/.local/bin/kenv
 
 grep -q '.local/bin' ~/.zshrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 source ~/.zshrc
+kenv --version
 ```
 
 Using bash? Replace `~/.zshrc` with `~/.bash_profile`.
@@ -185,17 +188,16 @@ py -m pip install -U kaggle
 
 Close and reopen PowerShell after installing Python so that `py` is on your `PATH`.
 
-**2. Install kenv**
+**2. Install kenv** (run from the project folder, which contains `kenv.py` and `kenv_ui\`)
 
 ```powershell
 $dir = "$env:LOCALAPPDATA\kenv"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item kenv.py $dir -Force
-Copy-Item kenv_phase5_ui $dir -Recurse -Force
+Copy-Item kenv_ui $dir -Recurse -Force
 
 @'
 @echo off
-if not defined KENV_UI_DIR set "KENV_UI_DIR=%LOCALAPPDATA%\kenv\kenv_phase5_ui\kenv_ui"
 py "%LOCALAPPDATA%\kenv\kenv.py" %*
 '@ | Set-Content "$dir\kenv.cmd" -Encoding ascii
 
@@ -205,7 +207,7 @@ if (($userPath -split ";") -notcontains $dir) {
 }
 ```
 
-Close and reopen PowerShell so the new `PATH` takes effect.
+Close and reopen PowerShell so the new `PATH` takes effect, then check with `kenv --version`.
 
 **3.** Continue with [Kaggle credentials](#kaggle-credentials).
 
@@ -992,7 +994,7 @@ kenv looked in:
     ~/.kenv/ui
 ```
 
-That is fixed by the `KENV_UI_DIR` line already in the launchers from the [Installation](#installation) section.
+Copy the `kenv_ui` folder next to the installed `kenv.py`, as the [Installation](#installation) and [Update](#update) steps do. If an old launcher still sets `KENV_UI_DIR`, rewrite it as shown in [Update](#update).
 
 ### 18. Lazy local access (experimental)
 
@@ -1089,7 +1091,7 @@ kenv ollama dataset                                             # what is in it 
 
 How a build works:
 
-1. kenv pushes a CPU-only, internet-on builder kernel (`<you>/ollama-kenv-builder`). It installs `zstd`, `pciutils` and Ollama, runs `ollama serve` with `OLLAMA_MODELS=/kaggle/working/models`, and pulls each model.
+1. kenv pushes a CPU-only, internet-on builder kernel (`<you>/ollama-kenv-builder`). It installs `zstd`, `pciutils` and Ollama, runs `ollama serve` and pulls each model. Models and the tar live on the kernel's scratch disk (`/kaggle/tmp` or `/tmp`, whichever has more room), not in `/kaggle/working`, which Kaggle caps at about 20 GB. Before each pull the kernel checks the model's size against free disk, and a full disk is reported with the numbers. The builder logs its free disk at the start.
 2. It packs the models folder into `ollama_models.tar` and writes `manifest.json` (models, sizes, quantization).
 3. It uploads both as a private dataset. If the dataset already exists, the builder attaches it, unpacks the models already in it, and uploads a new version with everything (a Kaggle dataset version replaces all files).
 4. The dataset slug and model list are saved in `.kenv/ollama.json`, and the build is logged as a CPU session and a run in `core.toml`.
@@ -1120,6 +1122,46 @@ In Cline: **API Provider** Ollama, tick **Use custom base URL** and paste the UR
 - `--gpu t4` and `t4x2` are the same Kaggle machine (two T4s). `p100` and `l4` depend on what Kaggle offers your account.
 - A model that is not in the dataset stops with a clear message before any GPU time is used. `--pull` downloads it in that session only. If the dataset does not exist at all, the session falls back to `ollama pull` and says so.
 - The URL reaches you through the same relay as kenv sessions, because Kaggle only shows a kernel's log after it finishes.
+
+### Listing, replacing and removing models
+
+```bash
+kenv ollama dataset                                                   # what is in the dataset
+kenv ollama dataset build --model qwen2.5-coder:14b --replace         # a new version with ONLY these models
+curl https://<your-url>.trycloudflare.com/api/tags                    # what a running session serves
+```
+
+There is no command to remove a single model yet. Rebuild with `--replace` and list the models you want to keep, or delete the whole dataset on kaggle.com (dataset page → ⋮ / Settings → Delete) and remove the `"dataset"` block from `.kenv/ollama.json`. Each `add-gguf` also created a source dataset named `<you>/ollama-models-gguf-<model>`; delete those by hand when you no longer need them. `ollama rm` inside a serve session only affects that throwaway kernel.
+
+### Disk space and big models
+
+The builder keeps models and the packed tar on the kernel's scratch disk (`/kaggle/tmp` or `/tmp`), which is far larger than `/kaggle/working` (capped at about 20 GB because Kaggle saves it as output). The first progress line shows both, for example `disk: /kaggle/tmp/kenv_ollama: 1048.8 GB free ...; /kaggle/working: 19.5 GB free`. The scratch disk is shared by the host, so treat its free space as an upper bound.
+
+- Uploading **from the kernel** (Kaggle Secrets attached) works for big datasets.
+- The **fallback** (download to your machine) only works while all models together pack to under about 19 GB, because the tar must pass through `/kaggle/working`. Attach the secrets before adding big models.
+- A T4 x2 machine has 2 × 16 GB of GPU memory: models up to about 20 GB run split across both GPUs. Larger `--ctx` values need more memory.
+
+### If a build is interrupted
+
+Let a build run until it prints `Dataset ready`. After the builder prints `done`, kenv still waits up to a minute for Kaggle to mark the kernel complete, then uploads (in the fallback, it downloads the tar first). If you stop it after `done`, **answer N** when kenv offers to delete the builder: its output still holds the tar. Then either run the build again, or finish by hand:
+
+```bash
+kaggle kernels output <you>/ollama-kenv-builder -p ./ollama_out
+# create ./ollama_out/ollama_dataset/dataset-metadata.json:
+#   {"title": "ollama-models", "id": "<you>/ollama-models", "licenses": [{"name": "other"}]}
+kaggle datasets create -p ./ollama_out/ollama_dataset -r skip          # or: kaggle datasets version ... -m "msg"
+kenv ollama serve --model <name>                                         # pass --model: .kenv/ollama.json was not updated
+```
+
+### Cline does not run commands by itself
+
+1. **Auto-approve is off.** In the Cline chat's auto-approve bar, tick *Execute safe commands* (or *Execute all commands*). Cline still asks when the model marks a command as needing approval.
+2. **The context window is too small.** Cline's system prompt alone is over 10,000 tokens. Start with `--ctx 32768` and set Cline's *Model context window* to the same number, because Cline sends it to Ollama as `num_ctx`.
+3. **The model is too small for Cline's tool format.** 7B models often describe a command instead of calling the tool. `qwen2.5-coder:14b`, `gpt-oss:20b` or `qwen2.5-coder:32b` fit on T4 x2 and follow it much better. Newer Cline versions may also offer a compact prompt for local models.
+
+### Using Groq instead
+
+Cline has a built-in **Groq** provider: create a key at console.groq.com (**API Keys**), pick *Groq* as the API Provider in Cline, paste the key and choose a model (Groq recommends `openai/gpt-oss-120b` for coding). Without the built-in provider, use *OpenAI Compatible* with base URL `https://api.groq.com/openai/v1`. Groq's free tier is rate-limited (HTTP 429 when exceeded).
 
 ---
 
@@ -1194,6 +1236,11 @@ Commands are ordered from basic to advanced.
 | `kenv unclip hook` / `unhook` | Install or remove a pre-commit hook that comments out kenv lines in staged files. |
 | `kenv init --lazy-local [--tunnel cloudflared\|ngrok]` | *Experimental.* Let the kernel read heavy files from your machine on demand. |
 | `kenv init --idle <min> --startup <sec>` | Tune the idle shutdown (default 20 min) and kernel startup wait (default 900 s). |
+| `kenv ollama dataset build --model <name> [--model ...]` | Store Ollama models as a private Kaggle dataset; a new version keeps the models already in it (`--replace` keeps only the listed ones, `--name <dataset>`, `--upload auto\|kernel\|local`, `-f`). |
+| `kenv ollama dataset add-gguf <file.gguf> --name <model>` | Upload a local GGUF with a generated Modelfile and import it into the models dataset. |
+| `kenv ollama dataset` | List the models in the dataset (from `.kenv/ollama.json`). |
+| `kenv ollama serve [--model X] [--gpu t4\|t4x2\|p100\|l4] [--ctx N]` | GPU dev session: Ollama on Kaggle behind a tunnel URL, printed with the Cline settings (`--pull`, `--idle`, `--dataset`). |
+| `--verbose` | With any command: print every kaggle CLI command before it runs. |
 
 ---
 
@@ -1251,7 +1298,7 @@ kenv ui --idle 30            # stop after 30 idle minutes
 2. `kenv_ui/` next to `kenv.py`
 3. `~/.kenv/ui`
 
-The launchers in [Installation](#installation) set `KENV_UI_DIR` to the bundled `kenv_phase5_ui/kenv_ui` folder.
+The [Installation](#installation) steps copy `kenv_ui/` next to `kenv.py`, so nothing needs to be set. `KENV_UI_DIR` is only for a dashboard kept somewhere else.
 
 **Rebuilding the dashboard yourself** (needs Node.js 18+; `kenv.py` itself stays stdlib-only):
 
@@ -1280,19 +1327,64 @@ Files kenv creates:
 | `<project>/.kenv/` | Versions (`vN/`), `core.toml`, logs, session times, sync hashes, attached datasets. |
 | `<project>/.kenvignore` | Paths excluded from sync. |
 | `<project>/kenv_shim.py` | Written automatically; keeps `from kenv_shim import kenv` safe. |
+| `<project>/.kenv/ollama.json` | `kenv ollama`: the models dataset and its model list, and the dev-session URL while a session runs. |
 | `~/.kenv/sessions` | Per-machine session state. |
 
 ---
 
 ## Updating and uninstalling
 
-**Update:** pull the latest project files, then repeat the copy step of your platform's install (the launcher does not need to be recreated).
+### Update
+
+Get the new project files first, either with `git pull` in your clone or by unzipping the new release. Then run the commands for your platform **from inside the project folder** (it contains `kenv.py` and `kenv_ui/`). They replace `kenv.py` and the dashboard, rewrite the launcher, and remove the dashboard folder of older installs (`kenv_phase5_ui`). The old launcher pointed `KENV_UI_DIR` at that folder, so the new dashboard would never load without this step.
+
+**Linux / macOS**
 
 ```bash
-cd kenv && git pull
+cd kenv && git pull                      # or: unzip the new release and cd into it
+
+rm -rf ~/.local/share/kenv/kenv_ui ~/.local/share/kenv/kenv_phase5_ui
+cp kenv.py ~/.local/share/kenv/
+cp -r kenv_ui ~/.local/share/kenv/
+chmod +x ~/.local/share/kenv/kenv.py
+
+cat > ~/.local/bin/kenv << 'EOF'
+#!/usr/bin/env bash
+exec python3 "$HOME/.local/share/kenv/kenv.py" "$@"
+EOF
+chmod +x ~/.local/bin/kenv
+
+hash -r                                  # forget the old command location in this shell
+kenv --version                           # should print the new version
 ```
 
-**Uninstall (Linux / macOS):**
+**Windows (PowerShell)**
+
+```powershell
+cd kenv; git pull                        # or: unzip the new release and cd into it
+
+$dir = "$env:LOCALAPPDATA\kenv"
+Remove-Item -Recurse -Force "$dir\kenv_ui", "$dir\kenv_phase5_ui" -ErrorAction SilentlyContinue
+Copy-Item kenv.py $dir -Force
+Copy-Item kenv_ui $dir -Recurse -Force
+
+@'
+@echo off
+py "%LOCALAPPDATA%\kenv\kenv.py" %*
+'@ | Set-Content "$dir\kenv.cmd" -Encoding ascii
+
+kenv --version
+```
+
+If `kenv --version` still shows the old version, another copy comes first on your `PATH`: `which -a kenv` (Linux/macOS) or `where kenv` (Windows) shows every copy. If you set `KENV_UI_DIR` yourself (for example in `~/.zshrc`), remove it or point it at the new `kenv_ui` folder.
+
+**VS Code extension:** install the new `kenv-vscode-<version>.vsix` with **Extensions → ⋯ → Install from VSIX…** and reload the window. If the `kenv.kenvPath` setting points at your own `kenv.py`, update that file with the commands above, or clear the setting to use the bundled one.
+
+Your projects need no changes: `.kenv/` folders from older versions keep working.
+
+### Uninstall
+
+**Linux / macOS:**
 
 ```bash
 rm -rf ~/.local/share/kenv ~/.local/bin/kenv ~/.kenv
@@ -1300,7 +1392,7 @@ rm -rf ~/.local/share/kenv ~/.local/bin/kenv ~/.kenv
 
 Then remove the `PATH` line from `~/.zshrc` (or `~/.bashrc`) if you no longer need it.
 
-**Uninstall (Windows, PowerShell):**
+**Windows (PowerShell):**
 
 ```powershell
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\kenv", "$env:USERPROFILE\.kenv"
@@ -1308,7 +1400,7 @@ Remove-Item -Recurse -Force "$env:LOCALAPPDATA\kenv", "$env:USERPROFILE\.kenv"
 
 Then remove `%LOCALAPPDATA%\kenv` from your user `PATH` (System Properties → Environment Variables).
 
-Project folders keep their own `.kenv/`; delete it per project if you want it gone.
+Project folders keep their own `.kenv/`; delete it per project if you want it gone. Kaggle-side leftovers are not removed by uninstalling: delete them on kaggle.com (`kenv --sweep` first removes leftover `kenv-*` kernels; the `ollama-kenv-builder` kernel and your datasets are only deleted by hand).
 
 ---
 
@@ -1321,7 +1413,10 @@ Project folders keep their own `.kenv/`; delete it per project if you want it go
 | `externally-managed-environment` on `pip install` | Use `pipx install kaggle`, or a virtual environment. |
 | "Kaggle rejected them" | Create a fresh token (Kaggle → Settings → API → Create New Token) and replace `kaggle.json`. |
 | `relay NOT reachable` | Check your connection or firewall, or set `KENV_RELAY` to your own ntfy server. |
-| `kenv ui` says the dashboard files were not found | Make sure the launcher sets `KENV_UI_DIR` to `.../kenv_phase5_ui/kenv_ui`, or build the dashboard. |
+| `kenv ui` says the dashboard files were not found | Copy the `kenv_ui` folder next to the installed `kenv.py` (see [Update](#update)), unset an old `KENV_UI_DIR`, or build the dashboard. |
+| `kenv ui` shows the old dashboard | An old launcher still sets `KENV_UI_DIR` to `kenv_phase5_ui`: rewrite the launcher as in [Update](#update). |
+| `unrecognized arguments: --model` (or `ollama` is unknown) | You are running an older `kenv.py`. Update it ([Update](#update)) and check `kenv --version`. |
+| Ollama build: `No space left on device` | Update kenv: models now go to the kernel's scratch disk, not the ~20 GB `/kaggle/working`. |
 | "This folder is not a kenv project" | Run `kenv init` in your project folder (or a folder below it). |
 | Leftover kernels after a crash | `kenv --sweep`. |
 | GPU not available | Availability depends on your Kaggle account and quota. Try `kenv gpu t4`, `kenv gpu l4`, or check phone verification on Kaggle. |
