@@ -1,647 +1,247 @@
-// kenv dashboard ("console" layout): dark navigation sidebar, a version rail that stays on screen, and the pages.
+// kenv dashboard, laid out as an IDE workspace: activity bar, version explorer, a tabbed workspace panel with the
+// session strip docked under it, a status bar, and a command palette (Ctrl/Cmd+K).
 // Read-only: every call is a GET to the local `kenv ui` server (see ui_api in kenv.py).
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  Alert, Button, Collapse, ConfigProvider, Drawer, Empty, Input, Progress, Segmented, Select, Spin, Switch, Table, Tag,
-  Tooltip, Typography, theme,
-} from "antd";
-import {
-  ApartmentOutlined, AppstoreOutlined, BranchesOutlined, CloudServerOutlined, CodeOutlined, DashboardOutlined,
-  DiffOutlined, FieldTimeOutlined, FileSearchOutlined, LineChartOutlined, MenuOutlined, ReloadOutlined, RobotOutlined,
-  ThunderboltOutlined,
-} from "@ant-design/icons";
-import {
-  Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip as RTip, XAxis, YAxis,
-} from "recharts";
+import { Icon } from "./icons.jsx";
+import { ago, copyText, dur, isGpu, num, plural, store, useApi, when } from "./lib.js";
+import { Branch, Empty, Fail, Meter, Metric, Pane, Spinner, State, Tag, Tags, Wait } from "./ui.jsx";
+import { Deps, Diff, IO, Logs, Ollama, Overview, Quota, Resources, Runs, Sessions } from "./pages.jsx";
 
-const { Text } = Typography;
-
-// ---------------------------------------------------------------- data
-async function api(path, params = {}) {
-  const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ""));
-  const r = await fetch(`/api/${path}${q.toString() ? "?" + q : ""}`, { credentials: "same-origin" });
-  let body = null;
-  try { body = await r.json(); } catch (e) { /* not json */ }
-  if (!r.ok) throw new Error((body && body.error) || (r.status === 401 ? "Access token missing: open the link that `kenv ui` printed." : `HTTP ${r.status}`));
-  return body;
-}
-
-function useApi(path, params, enabled = true, pollMs = 0) {
-  const [state, set] = useState({ data: null, error: null, loading: enabled });
-  const key = path + JSON.stringify(params);
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    if (!enabled) return undefined;
-    let dead = false;
-    set((s) => ({ ...s, loading: s.data === null || tick === 0 }));
-    const run = () => api(path, params)
-      .then((data) => !dead && set({ data, error: null, loading: false }))
-      .catch((error) => !dead && set({ data: null, error: error.message, loading: false }));
-    run();
-    const id = pollMs ? setInterval(run, pollMs) : null;
-    return () => { dead = true; if (id) clearInterval(id); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, enabled, tick, pollMs]);
-  return { ...state, reload: () => setTick((t) => t + 1) };
-}
-
-const store = {   // per-viewer conveniences only; the page works without them
-  get: (k, d) => { try { return window.localStorage.getItem(k) || d; } catch (e) { return d; } },
-  set: (k, v) => { try { window.localStorage.setItem(k, v); } catch (e) { /* private window */ } },
-};
-
-// ---------------------------------------------------------------- formatting
-const human = (n) => {
-  if (n === null || n === undefined) return "-";
-  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; let x = Number(n);
-  while (x >= 1024 && i < u.length - 1) { x /= 1024; i++; }
-  return `${i ? x.toFixed(1) : x.toFixed(0)} ${u[i]}`;
-};
-const dur = (s) => {
-  if (s === null || s === undefined) return "-";
-  s = Math.round(s); const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60);
-  return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
-};
-const when = (iso) => (iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "-");
-const ago = (iso) => {
-  if (!iso) return "never";
-  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
-  return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
-};
-const num = (x) => (typeof x === "number" ? (Number.isInteger(x) ? x : Number(x.toPrecision(5))) : x);
-const vlabel = (r) => (r.name ? `${r.version} · ${r.name}` : r.version);
-const isGpu = (g) => g && g !== "none";
-
-// ---------------------------------------------------------------- small building blocks
-function Hash({ h }) {
-  if (!h) return <Text type="secondary">-</Text>;
-  return <Tooltip title={h}><Text className="mono" copyable={{ text: h }}>{h.slice(0, 12)}…</Text></Tooltip>;
-}
-function Fail({ error }) { return error ? <Alert type="error" showIcon message={error} /> : null; }
-function Wait({ q, children }) {
-  if (q.error) return <Fail error={q.error} />;
-  if (q.loading && !q.data) return <div className="k-center"><Spin /></div>;
-  return q.data ? children(q.data) : null;
-}
-function None({ children }) { return <div className="k-none">{children}</div>; }
-
-function Panel({ title, extra, children, flush, className = "" }) {
-  return (
-    <section className={`k-panel ${flush ? "flush" : ""} ${className}`}>
-      {title || extra ? <header><h3>{title}</h3>{extra ? <div className="k-panel-extra">{extra}</div> : null}</header> : null}
-      <div className="k-panel-body">{children}</div>
-    </section>
-  );
-}
-
-function Stat({ label, value, sub, tone, children }) {
-  return (
-    <div className={`k-stat ${tone || ""}`}>
-      <div className="lbl">{label}</div>
-      <div className="val">{value}</div>
-      {sub ? <div className="sub">{sub}</div> : null}
-      {children}
-    </div>
-  );
-}
-
-function Cmd({ children }) {
-  return <div className="k-cmd"><Text className="mono" copyable={{ text: children }}>{children}</Text></div>;
-}
-
-function Chart({ title, unit, kind = "bar", data, x, keys, height = 190 }) {
-  const { token } = theme.useToken();
-  const colors = [token.colorPrimary, "#f59e0b", "#10b981", "#ec4899"];
-  const C = kind === "line" ? LineChart : BarChart;
-  return (
-    <Panel title={<>{title}{unit ? <span className="k-unit"> {unit}</span> : null}</>}>
-      {data.length === 0 ? <None>no data</None> : (
-        <ResponsiveContainer width="100%" height={height}>
-          <C data={data} margin={{ top: 6, right: 8, bottom: 0, left: -14 }}>
-            <CartesianGrid vertical={false} stroke={token.colorBorderSecondary} />
-            <XAxis dataKey={x} tick={{ fontSize: 11, fill: token.colorTextSecondary }} axisLine={false} tickLine={false} />
-            <YAxis tick={{ fontSize: 11, fill: token.colorTextSecondary }} width={52} axisLine={false} tickLine={false} />
-            <RTip cursor={{ fill: token.colorFillTertiary }} contentStyle={{ background: token.colorBgElevated, border: `1px solid ${token.colorBorder}`, borderRadius: 8, fontSize: 12 }} />
-            {keys.length > 1 ? <Legend wrapperStyle={{ fontSize: 11 }} /> : null}
-            {keys.map((k, i) => (kind === "line"
-              ? <Line key={k} type="monotone" dataKey={k} stroke={colors[i % 4]} strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} connectNulls />
-              : <Bar key={k} dataKey={k} fill={colors[i % 4]} radius={[4, 4, 0, 0]} maxBarSize={56} isAnimationActive={false} />))}
-          </C>
-        </ResponsiveContainer>)}
-    </Panel>
-  );
-}
-
-// ---------------------------------------------------------------- overview
-function Lineage({ ov, version, pick }) {
-  return (
-    <div className="k-lineage">
-      {ov.branches.map((b) => (
-        <div className="lane" key={b.name}>
-          <div className="lname">
-            <BranchesOutlined /> {b.name}
-            <small>{b.name === ov.branch ? "current" : b.parent ? `from ${b.parent}` : ""}</small>
-          </div>
-          <div className="nodes">
-            {b.versions.length ? b.versions.map((v, i) => (
-              <React.Fragment key={v}>
-                {i ? <span className="link" /> : null}
-                <button type="button" className={`dot ${v === version ? "sel" : ""} ${v === ov.active ? "active" : ""}`} onClick={() => pick(v, "sessions")}>{v}</button>
-              </React.Fragment>)) : <Text type="secondary">no commits yet</Text>}
-          </div>
-        </div>))}
-    </div>
-  );
-}
-
-function Overview({ ov, rows, version, pick, quota, ollama }) {
-  const sessions = rows.reduce((a, r) => a + (r.sessions || 0), 0);
-  const total = rows.reduce((a, r) => a + (r.total_s || 0), 0);
-  const act = rows.find((r) => r.version === ov.active);
-  const cols = [
-    { title: "Version", dataIndex: "version", render: (_, r) => <a onClick={() => pick(r.version, "sessions")}><b>{r.version}</b>{r.name ? <Text type="secondary"> {r.name}</Text> : null}</a> },
-    { title: "Tags", dataIndex: "tags", render: (t, r) => <>{r.active ? <Tag color="green">active</Tag> : null}{t.map((x) => <Tag key={x} color="purple">{x}</Tag>)}{r.auto ? <Tag>auto-save</Tag> : null}</> },
-    { title: "Branch", dataIndex: "branch", render: (b) => <span className="k-branch"><BranchesOutlined /> {b}</span> },
-    { title: "Message", dataIndex: "message", ellipsis: true, render: (m, r) => m || (r.committed ? "" : <Text type="secondary">never committed</Text>) },
-    { title: "Sessions", dataIndex: "sessions", align: "right" },
-    { title: "Time", dataIndex: "total_s", align: "right", render: (s) => <span className="num">{dur(s)}</span> },
-    { title: "Last used", dataIndex: "last_used", render: (t) => <Tooltip title={when(t)}>{ago(t)}</Tooltip> },
-    { title: "Metrics", dataIndex: "metrics", render: (m) => Object.entries(m || {}).map(([k, v]) => <Tag key={k} className="k-metric">{k} <b>{num(v)}</b></Tag>) },
-  ];
-  return (
-    <div className="k-stack">
-      <div className="k-stats">
-        <Stat label="Versions" value={rows.length} sub={`${ov.branches.length} branch(es) · ${ov.tags.length} tag(s)`} />
-        <Stat label="Sessions" value={sessions} sub={ov.live ? "one running now" : "none running"} tone={ov.live ? "good" : ""} />
-        <Stat label="Kernel time" value={dur(total)} sub="across all versions" />
-        {quota ? (
-          <Stat label="GPU this week" value={`${quota.used_h.toFixed(1)} h`} sub={`of ${quota.limit_h} h · estimate`} tone={quota.pct >= 100 ? "bad" : quota.pct >= Math.min(...quota.warn) ? "warn" : ""}>
-            <Progress percent={Math.min(100, Math.round(quota.pct))} showInfo={false} size="small" strokeColor={quota.pct >= 100 ? "#ef4444" : quota.pct >= Math.min(...quota.warn) ? "#f59e0b" : undefined} />
-          </Stat>) : <Stat label="GPU this week" value="-" sub="not part of a single-version view" />}
-      </div>
-      <div className="k-grid-2">
-        <Panel title="Active version" extra={act ? <a onClick={() => pick(act.version, "sessions")}>open →</a> : null}>
-          {act ? (
-            <div className="k-active">
-              <div className="big">{act.version}{act.name ? <span> {act.name}</span> : null}</div>
-              <div className="k-tags"><span className="k-branch"><BranchesOutlined /> {act.branch}</span>{act.accelerator ? <Tag color="purple">{act.accelerator}</Tag> : null}{act.tags.map((t) => <Tag key={t}>{t}</Tag>)}</div>
-              <Text type="secondary">{act.message || "no commit message"} · last used {ago(act.last_used)}</Text>
-              <div className="k-tags">{Object.entries(act.metrics || {}).map(([k, v]) => <Tag key={k} className="k-metric">{k} <b>{num(v)}</b></Tag>)}</div>
-            </div>) : <None>no active version</None>}
-        </Panel>
-        <Panel title="Ollama models" extra={<a onClick={() => pick(null, "ollama")}>open →</a>}>
-          {ollama && ollama.dataset ? (
-            <div className="k-active">
-              <Text className="mono">{ollama.dataset.ref}</Text>
-              <div className="k-tags">{(ollama.dataset.models || []).map((m) => <Tag key={m.name} icon={<RobotOutlined />}>{m.name}</Tag>)}</div>
-              <Text type="secondary">{(ollama.dataset.models || []).length} model(s) · {human(ollama.dataset.tar_bytes)} · updated {ago(ollama.dataset.updated)}</Text>
-            </div>) : <None>No models dataset yet. Build one with <span className="mono">kenv ollama dataset build --model qwen2.5-coder:7b</span></None>}
-        </Panel>
-      </div>
-      <Panel title="Lineage"><Lineage ov={ov} version={version} pick={pick} /></Panel>
-      <Panel title="All versions" flush>
-        <Table size="small" rowKey="version" columns={cols} dataSource={[...rows].reverse()} pagination={false} scroll={{ x: true }}
-          rowClassName={(r) => (r.version === version ? "k-row-sel" : "")} />
-      </Panel>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------- version pages
-function SessionBars({ sessions }) {
-  const max = Math.max(1, ...sessions.map((s) => s.duration_s || 0));
-  const tone = { running: "run", ended: "", lost: "lost" };
-  return (
-    <div className="k-bars">
-      {[...sessions].reverse().map((s) => (
-        <div className="row" key={s.sid || s.start}>
-          <div className="when">
-            <div>{when(s.start)}</div>
-            <small>{s.state === "running" ? "running now" : s.ended_by || s.state}{s.estimated ? " · end estimated" : ""}</small>
-          </div>
-          <div className="track">
-            <div className={`fill ${isGpu(s.gpu) ? "gpu" : "cpu"} ${tone[s.state]}`} style={{ width: `${Math.max(2, (100 * (s.duration_s || 0)) / max)}%` }} />
-          </div>
-          <div className="meta">
-            <span className="num">{dur(s.duration_s)}</span>
-            {s.kind === "ollama-build" ? <Tag icon={<RobotOutlined />}>ollama build</Tag> : null}
-            {s.kind === "ollama-serve" ? <Tag icon={<RobotOutlined />} color="purple">ollama serve</Tag> : null}
-            <Tag color={isGpu(s.gpu) ? "purple" : undefined}>{isGpu(s.gpu) ? `GPU ${s.gpu}` : "CPU"}</Tag>
-            {(s.gpu_log || []).length ? <Tooltip title="accelerator switches"><Tag>{s.gpu_log.length}×</Tag></Tooltip> : null}
-          </div>
-        </div>))}
-    </div>
-  );
-}
-
-function Sessions({ d }) {
-  const total = d.sessions.reduce((a, s) => a + (s.duration_s || 0), 0);
-  const gpu = d.sessions.filter((s) => isGpu(s.gpu)).reduce((a, s) => a + (s.duration_s || 0), 0);
-  return (
-    <div className="k-stack">
-      <div className="k-stats">
-        <Stat label="Sessions" value={d.sessions.length} sub={d.sessions.some((s) => s.state === "running") ? "one running now" : "all ended"} />
-        <Stat label="Total time" value={dur(total)} />
-        <Stat label="On a GPU" value={dur(gpu)} sub={total ? `${Math.round((100 * gpu) / total)}% of the time` : ""} />
-        <Stat label="Longest" value={dur(Math.max(0, ...d.sessions.map((s) => s.duration_s || 0)))} />
-      </div>
-      <Panel title="Sessions, newest first" extra={<span className="k-legend"><i className="gpu" /> GPU <i className="cpu" /> CPU</span>}>
-        {d.sessions.length === 0 ? <None>no sessions in this version yet</None> : <SessionBars sessions={d.sessions} />}
-      </Panel>
-    </div>
-  );
-}
-
-function Runs({ d, rows }) {
-  const metricNames = useMemo(() => [...new Set(Object.keys(d.metrics || {}))], [d]);
-  const across = useMemo(() => {
-    const names = [...new Set(rows.flatMap((r) => Object.entries(r.metrics || {}).filter(([, v]) => typeof v === "number").map(([k]) => k)))];
-    return names.map((n) => ({ n, data: rows.filter((r) => typeof (r.metrics || {})[n] === "number").map((r) => ({ version: r.version, [n]: r.metrics[n] })) }));
-  }, [rows]);
-  const within = useMemo(() => {
-    const by = {};
-    [...d.runs].filter((r) => r.kind === "metric" && typeof r.value === "number").reverse().forEach((r) => { (by[r.name] = by[r.name] || []).push({ n: by[r.name].length + 1, value: r.value }); });
-    return Object.entries(by);
-  }, [d]);
-  const cols = [
-    { title: "Run", dataIndex: "id", width: 80, render: (x) => <span className="mono">{x}</span> },
-    { title: "Kind", dataIndex: "kind", render: (k) => <Tag color={k === "ollama-build" ? "purple" : undefined}>{k}</Tag> },
-    { title: "Label", dataIndex: "label", render: (l, r) => (r.kind === "metric" ? `${r.name} = ${num(r.value)}` : l) },
-    { title: "Status", dataIndex: "status", render: (s, r) => <Tooltip title={r.error}><Tag color={s === "failed" ? "red" : "green"}>{s}</Tag></Tooltip> },
-    { title: "Started", dataIndex: "started", render: when },
-    { title: "Duration", dataIndex: "duration_s", align: "right", render: (s) => (s === undefined ? "" : <span className="num">{dur(s)}</span>) },
-    { title: "RAM peak", dataIndex: "ram_peak_gb", align: "right", render: (x) => (x === undefined ? "" : <span className="num">{x} GB</span>) },
-    { title: "VRAM peak", dataIndex: "vram_peak_gb", align: "right", render: (x) => (x === undefined ? "" : <span className="num">{x} GB</span>) },
-  ];
-  return (
-    <div className="k-stack">
-      <Panel title="Metrics of this version">{metricNames.length ? <div className="k-tags">{metricNames.map((k) => <Tag key={k} className="k-metric">{k} <b>{num(d.metrics[k])}</b></Tag>)}</div> : <None>none recorded (kenv.metric("auc", 0.93))</None>}</Panel>
-      {across.length ? <div className="k-grid">{across.map((c) => <Chart key={c.n} kind="line" title={`${c.n} across versions`} data={c.data} x="version" keys={[c.n]} />)}</div> : null}
-      {within.length ? <div className="k-grid">{within.map(([n, data]) => <Chart key={n} kind="line" title={`${n} within ${d.version}`} unit="by run" data={data} x="n" keys={["value"]} />)}</div> : null}
-      <Panel title="Run history" flush>
-        <Table size="small" rowKey="id" columns={cols} dataSource={d.runs} pagination={{ pageSize: 15, hideOnSinglePage: true }} scroll={{ x: true }} locale={{ emptyText: "no runs recorded yet" }} />
-      </Panel>
-    </div>
-  );
-}
-
-function Resources({ d, rows }) {
-  const per = (key) => rows.filter((r) => r.resources && r.resources[key] !== undefined).map((r) => ({ version: r.version, [key]: r.resources[key] }));
-  const timed = d.runs.filter((r) => r.kind === "timed").reverse().map((r) => ({ run: r.id, label: r.label, ...r }));
-  const res = d.resources || {};
-  return (
-    <div className="k-stack">
-      <div className="k-stats five">
-        <Stat label="RAM peak" value={`${res.ram_peak_gb ?? "-"} GB`} />
-        <Stat label="VRAM peak" value={`${res.vram_peak_gb ?? "-"} GB`} />
-        <Stat label="CPU peak" value={`${res.cpu_peak_pct ?? "-"} %`} />
-        <Stat label="Disk peak" value={`${res.disk_peak_gb ?? "-"} GB`} />
-        <Stat label="Runtime" value={`${res.runtime_min ?? "-"} min`} sub="last session" />
-      </div>
-      {rows.length > 1 ? (<>
-        <h4 className="k-sub">Across versions</h4>
-        <div className="k-grid">
-          <Chart title="RAM peak" unit="GB" data={per("ram_peak_gb")} x="version" keys={["ram_peak_gb"]} />
-          <Chart title="VRAM peak" unit="GB" data={per("vram_peak_gb")} x="version" keys={["vram_peak_gb"]} />
-          <Chart title="CPU peak" unit="%" data={per("cpu_peak_pct")} x="version" keys={["cpu_peak_pct"]} />
-          <Chart title="Disk peak" unit="GB" data={per("disk_peak_gb")} x="version" keys={["disk_peak_gb"]} />
-          <Chart title="Runtime" unit="min" data={per("runtime_min")} x="version" keys={["runtime_min"]} />
-        </div></>) : null}
-      <h4 className="k-sub">Timed runs in {d.version} <Text type="secondary">kenv.time_start / time_end</Text></h4>
-      {timed.length === 0 ? <Panel><None>no timed runs in this version</None></Panel> : (
-        <div className="k-grid">
-          <Chart title="RAM peak" unit="GB" data={timed} x="run" keys={["ram_peak_gb"]} />
-          <Chart title="VRAM peak" unit="GB" data={timed} x="run" keys={["vram_peak_gb"]} />
-          <Chart title="CPU average" unit="%" data={timed} x="run" keys={["cpu_avg_pct"]} />
-          <Chart title="Disk change" unit="MB" data={timed} x="run" keys={["disk_delta_mb"]} />
-          <Chart title="Duration" unit="s" data={timed} x="run" keys={["duration_s"]} />
-        </div>)}
-    </div>
-  );
-}
-
-function IO({ d }) {
-  const out = [
-    { title: "Output file", dataIndex: "path", render: (p) => <Text className="mono">{p}</Text> },
-    { title: "Size", dataIndex: "size", align: "right", render: (s) => <span className="num">{human(s)}</span>, sorter: (a, b) => (a.size || 0) - (b.size || 0) },
-    { title: "SHA-256", dataIndex: "sha256", render: (h) => <Hash h={h} /> },
-  ];
-  const total = d.io.outputs.reduce((a, o) => a + (o.size || 0), 0);
-  return (
-    <div className="k-stack">
-      <div className="k-grid">
-        <Panel title="Inputs · Kaggle datasets">{d.io.datasets.length ? <div className="k-tags">{d.io.datasets.map((x) => <Tag key={x}>{x}</Tag>)}</div> : <None>none attached</None>}</Panel>
-        <Panel title="Mounted at /kaggle/input">{d.io.mounted.length ? <div className="k-tags">{d.io.mounted.map((x) => <Tag key={x}>{x}</Tag>)}</div> : <None>nothing recorded</None>}</Panel>
-        <Panel title="Secret references">{d.secrets.length ? <div className="k-tags">{d.secrets.map((x) => <Tag key={x} color="gold">{x}</Tag>)}</div> : <None>none</None>}<div className="k-note">Names only: kenv never stores secret values.</div></Panel>
-      </div>
-      <Panel title={`Outputs pulled back · ${d.io.outputs.length} file(s), ${human(total)}`} flush>
-        <Table size="small" rowKey="path" columns={out} dataSource={d.io.outputs} pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: true }} locale={{ emptyText: "no outputs recorded yet" }} />
-      </Panel>
-      <Panel title={`Code snapshot · ${d.code.length} file(s)`} flush>
-        <Table size="small" rowKey="path" pagination={{ pageSize: 10, hideOnSinglePage: true }} dataSource={d.code} scroll={{ x: true }}
-          locale={{ emptyText: "no code snapshot (version never committed)" }}
-          columns={[{ title: "File", dataIndex: "path", render: (p) => <Text className="mono">{p}</Text> },
-            { title: "Size", dataIndex: "size", align: "right", render: (s, r) => (r.skipped ? <Tag>too big to copy</Tag> : <span className="num">{human(s)}</span>) },
-            { title: "SHA-256", dataIndex: "sha256", render: (h) => <Hash h={h} /> }]} />
-      </Panel>
-    </div>
-  );
-}
-
-function Deps({ d }) {
-  const [q, setQ] = useState("");
-  const all = Object.entries(d.dependencies.lock).map(([name, version]) => ({ name, version }));
-  const rows = all.filter((r) => r.name.toLowerCase().includes(q.toLowerCase()));
-  const declared = Object.entries(d.dependencies.declared || {});
-  return (
-    <div className="k-stack">
-      <div className="k-toolbar">
-        <Input.Search allowClear placeholder="Search packages" style={{ width: 260 }} value={q} onChange={(e) => setQ(e.target.value)} />
-        <Text type="secondary">{rows.length} of {all.length} pinned package(s){d.manifest.python ? ` · Python ${d.manifest.python}` : ""}{d.manifest.docker_image ? ` · image ${d.manifest.docker_image}` : ""}</Text>
-      </div>
-      {declared.length ? <Alert type="info" showIcon message="Declared by hand" description={<div className="k-tags">{declared.map(([k, v]) => <Tag key={k}>{k} {String(v)}</Tag>)}</div>} /> : null}
-      <Panel flush>
-        <Table size="small" rowKey="name" dataSource={rows} pagination={{ pageSize: 25, hideOnSinglePage: true }}
-          locale={{ emptyText: "the dependency lock is empty: no session has recorded packages for this version yet" }}
-          columns={[{ title: "Package", dataIndex: "name", sorter: (a, b) => a.name.localeCompare(b.name) }, { title: "Version", dataIndex: "version", render: (v) => <Text className="mono">{v}</Text> }]} />
-      </Panel>
-    </div>
-  );
-}
-
-function Mark({ text, q }) {
-  if (!q) return text;
-  const parts = text.split(new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "i"));
-  return parts.map((p, i) => (p.toLowerCase() === q.toLowerCase() ? <mark key={i}>{p}</mark> : p));
-}
-
-function Logs({ d, live }) {
-  const [q, setQ] = useState(""); const [term, setTerm] = useState(""); const [errors, setErrors] = useState(false);
-  const [follow, setFollow] = useState(false); const [limit, setLimit] = useState(300);
-  useEffect(() => { const t = setTimeout(() => setTerm(q.trim()), 300); return () => clearTimeout(t); }, [q]);
-  const res = useApi("logs", { v: d.version, q: term, errors: errors ? "1" : "0", limit }, true, follow ? 3000 : 0);
-  const box = useRef(null);
-  useEffect(() => { if (follow && box.current) box.current.scrollTop = box.current.scrollHeight; }, [res.data, follow]);
-  const lines = res.data ? res.data.lines : [];
-  return (
-    <div className="k-stack">
-      <div className="k-toolbar">
-        <Input.Search allowClear placeholder="Search the log" style={{ width: 280 }} value={q} onChange={(e) => setQ(e.target.value)} />
-        <label className="k-switch"><Switch size="small" checked={errors} onChange={setErrors} /> errors only</label>
-        <label className="k-switch"><Switch size="small" checked={follow} onChange={setFollow} /> follow{live ? " (a session is running)" : ""}</label>
-        {res.data && res.data.exists ? <Text type="secondary">{res.data.total} matching line(s){res.data.truncated ? " · newest 16 MB searched" : ""}</Text> : null}
-      </div>
-      <Fail error={res.error} />
-      {res.data && !res.data.exists ? <Panel><None>No log for this version yet: logs are recorded while a session for it is online.</None></Panel> : (
-        <div className="k-term mono" ref={box}>
-          {res.data && res.data.older > 0 ? <div className="k-older"><Button size="small" onClick={() => setLimit(limit + 500)}>Load {Math.min(500, res.data.older)} older lines ({res.data.older} not shown)</Button></div> : null}
-          {lines.map((l, i) => (
-            <div key={i} className={`logrow${l.src === "error" || l.src === "stderr" ? " err" : ""}`}>
-              <span className="logts">{l.ts ? l.ts.replace("T", " ").replace("Z", "").slice(5, 19) : ""}</span><span className="logsrc">{l.src}</span><span className="logtxt"><Mark text={l.text} q={term} /></span>
-            </div>))}
-          {res.data && lines.length === 0 ? <div className="k-older"><Text type="secondary">no lines</Text></div> : null}
-        </div>)}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------- project pages
-function Patch({ lines }) {
-  return <pre className="patch mono">{lines.map((l, i) => <span key={i} className={l.startsWith("+++") || l.startsWith("---") || l.startsWith("@@") ? "hunk" : l[0] === "+" ? "add" : l[0] === "-" ? "del" : ""}>{l || " "}</span>)}</pre>;
-}
-
-function Diff({ rows }) {
-  const names = rows.map((r) => ({ value: r.version, label: vlabel(r) }));
-  const pool = rows.filter((r) => r.committed).length > 1 ? rows.filter((r) => r.committed) : rows;   // default: the two newest snapshots
-  const [to, setTo] = useState(pool.length ? pool[pool.length - 1].version : null);
-  const [from, setFrom] = useState(pool.length > 1 ? pool[pool.length - 2].version : null);
-  const res = useApi("diff", { from, to }, !!(from && to && from !== to));
-  return (
-    <div className="k-stack">
-      <div className="k-toolbar"><Select style={{ width: 220 }} options={names} value={from} onChange={setFrom} /><Text>→</Text><Select style={{ width: 220 }} options={names} value={to} onChange={setTo} /></div>
-      {from === to ? <Alert type="info" showIcon message="Pick two different versions." /> : null}
-      {from !== to ? <Wait q={res}>{(x) => (
-        <div className="k-stack">
-          {x.snapshots.some((s) => !s) ? <Alert type="warning" showIcon message="A version without a snapshot (never committed) is shown as an empty project; its recorded metrics still count." /> : null}
-          <div className="k-stats">
-            <Stat label="Files added" value={x.files.filter((f) => f.status === "added").length} tone="good" />
-            <Stat label="Files changed" value={x.files.filter((f) => f.status === "modified").length} />
-            <Stat label="Files removed" value={x.files.filter((f) => f.status === "removed").length} tone={x.files.some((f) => f.status === "removed") ? "bad" : ""} />
-            <Stat label="Library changes" value={x.libs.length} />
-          </div>
-          <Panel title="Code">
-            {x.files.length === 0 ? <None>identical</None> : (
-              <Collapse size="small" items={x.files.map((f) => ({
-                key: f.path,
-                label: <span className="k-file"><Tag color={f.status === "added" ? "green" : f.status === "removed" ? "red" : "blue"}>{f.status}</Tag><Text className="mono">{f.path}</Text>{f.plus !== undefined ? <span className="k-pm"><b className="p">+{f.plus}</b> <b className="m">−{f.minus}</b></span> : null}</span>,
-                children: f.binary ? <Text type="secondary">binary or too large to show</Text> : f.patch === null ? <Text type="secondary">only the first 40 files show a patch</Text> : <><Patch lines={f.patch} />{f.cut ? <Text type="secondary">patch cut at 400 lines</Text> : null}</>,
-              }))} />)}
-          </Panel>
-          <div className="k-grid">
-            <Panel title="Libraries" flush>
-              <Table size="small" rowKey="name" pagination={{ pageSize: 8, hideOnSinglePage: true }} dataSource={x.libs} locale={{ emptyText: "identical" }}
-                columns={[{ title: "Package", dataIndex: "name" }, { title: "Change", render: (_, r) => (r.from === null ? <Tag color="green">+ {r.to}</Tag> : r.to === null ? <Tag color="red">− {r.from}</Tag> : <Text className="mono">{r.from} → {r.to}</Text>) }]} />
-            </Panel>
-            <Panel title="Metrics" flush>
-              <Table size="small" rowKey="name" pagination={false} dataSource={x.metrics} locale={{ emptyText: "none recorded" }}
-                columns={[{ title: "Metric", dataIndex: "name" }, { title: x.from_label, dataIndex: "from", render: (v) => (v === null || v === undefined ? "-" : num(v)) },
-                  { title: x.to_label, dataIndex: "to", render: (v) => (v === null || v === undefined ? "-" : num(v)) },
-                  { title: "Δ", dataIndex: "delta", render: (v) => (v === null ? "" : <Text type={v < 0 ? "success" : v > 0 ? "danger" : undefined}>{v > 0 ? "+" : ""}{num(v)}</Text>) }]} />
-              <div className="k-note" style={{ padding: "8px 12px" }}>Whether lower or higher is better depends on the metric.</div>
-            </Panel>
-            <Panel title="Inputs (datasets)">{x.inputs.added.length + x.inputs.removed.length === 0 ? <None>identical</None> : <div className="k-tags">{x.inputs.added.map((i) => <Tag color="green" key={i}>+ {i}</Tag>)}{x.inputs.removed.map((i) => <Tag color="red" key={i}>− {i}</Tag>)}</div>}</Panel>
-          </div>
-        </div>)}</Wait> : null}
-    </div>
-  );
-}
-
-function Quota({ q }) {
-  if (!q) return <Panel><None>The quota estimate is not part of a single-version dashboard.</None></Panel>;
-  return (
-    <div className="k-stack">
-      <Alert type="warning" showIcon message="Approximate" description={q.note} />
-      <div className="k-stats">
-        <Stat label="Used, rolling 7 days" value={`${q.used_h.toFixed(1)} h`} tone={q.pct >= 100 ? "bad" : q.pct >= Math.min(...q.warn) ? "warn" : ""}>
-          <Progress percent={Math.min(100, Math.round(q.pct))} size="small" status={q.pct >= 100 ? "exception" : "normal"} />
-        </Stat>
-        <Stat label="Left" value={`${q.left_h.toFixed(1)} h`} sub={`of your own ${q.limit_h} h limit`} />
-        <Stat label="Warnings at" value={q.warn.map((w) => `${w}%`).join(" · ")} sub="kenv quota set warn 80,95" />
-        <Stat label="Projects counted" value={q.projects_counted} />
-      </div>
-      <Chart title="GPU hours per day (UTC), estimate" unit="h" data={q.days} x="day" keys={["hours"]} height={240} />
-      <Text type="secondary">Change the limit in your terminal: <span className="mono">kenv quota set limit 30</span></Text>
-    </div>
-  );
-}
-
-function Ollama({ q }) {
-  return (
-    <Wait q={q}>{(o) => {
-      const d = o.dataset;
-      const models = (d && d.models) || [];
-      const biggest = Math.max(1, ...models.map((m) => m.size || 0));
-      const name = d ? d.ref.split("/")[1] : o.default_name;
-      return (
-        <div className="k-stack">
-          {!d ? (
-            <Panel title="No models dataset yet">
-              <p>Ollama models are stored once as a private Kaggle dataset, so a dev session never downloads them again. Build one from your terminal:</p>
-              <Cmd>kenv ollama dataset build --model qwen2.5-coder:7b</Cmd>
-            </Panel>) : (<>
-              <div className="k-stats">
-                <Stat label="Dataset" value={<a className="mono k-ref" href={`https://www.kaggle.com/datasets/${d.ref}`} target="_blank" rel="noreferrer">{d.ref}</a>} sub={`updated ${ago(d.updated)}`} />
-                <Stat label="Models" value={models.length} sub={`${models.filter((m) => m.source === "gguf").length} imported from GGUF`} />
-                <Stat label="Packed size" value={human(d.tar_bytes)} sub={`ollama ${d.ollama_version || "?"}`} />
-                <Stat label="Last upload" value={d.upload_method === "kernel" ? "from the kernel" : "via this machine"}
-                  sub={d.upload_method === "kernel" ? "Kaggle Secrets worked" : "fallback: the tar was downloaded"} tone={d.upload_method === "kernel" ? "good" : "warn"} />
-              </div>
-              <Panel title="Models in the dataset" flush>
-                <Table size="small" rowKey="name" pagination={false} dataSource={models} scroll={{ x: true }}
-                  columns={[
-                    { title: "Model", dataIndex: "name", render: (n) => <Text className="mono" strong copyable={{ text: n }}>{n}</Text> },
-                    { title: "Size", dataIndex: "size", width: "32%", render: (s) => <div className="k-size"><div className="bar"><i style={{ width: `${(100 * (s || 0)) / biggest}%` }} /></div><span className="num">{human(s)}</span></div> },
-                    { title: "Params", dataIndex: "parameter_size" },
-                    { title: "Quant", dataIndex: "quantization", render: (x) => (x ? <Tag>{x}</Tag> : null) },
-                    { title: "Family", dataIndex: "family" },
-                    { title: "Source", dataIndex: "source", render: (s) => <Tag color={s === "gguf" ? "gold" : s === "pull" ? "purple" : undefined}>{s === "gguf" ? "local GGUF" : s === "pull" ? "ollama pull" : s}</Tag> },
-                  ]} />
-              </Panel></>)}
-          <Panel title="Dev session (kenv ollama serve)" extra={o.serve && o.serve.running ? <span className="k-live"><i /> running</span> : null}>
-            {!o.serve ? <None>Not started yet. Start one with <span className="mono">kenv ollama serve --model {models.length ? models[0].name : "qwen2.5-coder:7b"}</span></None> : (
-              <div className="k-stack" style={{ gap: 8 }}>
-                <div className="k-tags">
-                  <Tag icon={<RobotOutlined />}>{o.serve.model}</Tag><Tag color="purple">{(o.serve.gpu || "").toUpperCase()}</Tag>
-                  <Tag>ctx {o.serve.ctx}</Tag><Text type="secondary">{o.serve.running ? `started ${ago(o.serve.started)}` : `ended ${ago(o.serve.ended)}${o.serve.ended_by ? ` (${o.serve.ended_by})` : ""}`}</Text>
-                </div>
-                {o.serve.running && o.serve.url ? (<>
-                  <div className="k-note">Base URL for Cline (provider Ollama, "Use custom base URL"):</div>
-                  <Cmd>{o.serve.url}</Cmd>
-                  <Alert type="warning" showIcon message="Anyone with this URL can use the server while the session runs. Do not share it." />
-                </>) : <None>No live URL: the session has ended. A new session gets a new URL.</None>}
-              </div>)}
-          </Panel>
-          <div className="k-grid-2">
-            <Panel title="Builds" flush>
-              <Table size="small" rowKey={(r) => r.sid || r.start} pagination={{ pageSize: 8, hideOnSinglePage: true }} dataSource={o.builds} locale={{ emptyText: "no builds logged in this project" }}
-                columns={[
-                  { title: "Started", dataIndex: "start", render: (t) => <Tooltip title={when(t)}>{ago(t)}</Tooltip> },
-                  { title: "Took", dataIndex: "duration_s", align: "right", render: (s) => <span className="num">{dur(s)}</span> },
-                  { title: "Result", dataIndex: "status", render: (s, r) => <Tooltip title={r.error}><Tag color={s === "ok" ? "green" : s === "running" ? "blue" : "red"}>{s || r.ended_by || r.state}</Tag></Tooltip> },
-                  { title: "Logged in", dataIndex: "version" },
-                ]} />
-            </Panel>
-            <Panel title="Commands">
-              <div className="k-note">Add a model (a new dataset version keeps the ones already in it):</div>
-              <Cmd>{`kenv ollama dataset build --model llama3.2:3b --name ${name}`}</Cmd>
-              <div className="k-note">Import a GGUF from this machine:</div>
-              <Cmd>{"kenv ollama dataset add-gguf ./model.gguf --name my-model"}</Cmd>
-              <div className="k-note">Show what is in it:</div>
-              <Cmd>kenv ollama dataset</Cmd>
-              <div className="k-note">Start a GPU dev session for Cline:</div>
-              <Cmd>{`kenv ollama serve --model ${models.length ? models[0].name : "qwen2.5-coder:7b"} --gpu t4 --ctx 16384`}</Cmd>
-              {o.builder ? <div className="k-note">Builder kernel: <a className="mono" href={`https://www.kaggle.com/code/${o.builder}`} target="_blank" rel="noreferrer">{o.builder}</a></div> : null}
-            </Panel>
-          </div>
-          {Object.keys(o.gguf_sources || {}).length ? (
-            <Panel title="GGUF source datasets">
-              <div className="k-tags">{Object.entries(o.gguf_sources).map(([m, r]) => <Tag key={m}><b>{m}</b> ← {r}</Tag>)}</div>
-            </Panel>) : null}
-        </div>);
-    }}</Wait>
-  );
-}
-
-// ---------------------------------------------------------------- shell
-const PAGES = [
-  { group: "Project", key: "overview", label: "Overview", icon: <DashboardOutlined /> },
-  { group: "Project", key: "diff", label: "Diff", icon: <DiffOutlined />, multi: true },
-  { group: "Version", key: "sessions", label: "Sessions", icon: <FieldTimeOutlined />, v: true },
-  { group: "Version", key: "runs", label: "Runs & metrics", icon: <LineChartOutlined />, v: true },
-  { group: "Version", key: "resources", label: "Resources", icon: <ThunderboltOutlined />, v: true },
-  { group: "Version", key: "io", label: "I/O map", icon: <ApartmentOutlined />, v: true },
-  { group: "Version", key: "deps", label: "Dependencies", icon: <AppstoreOutlined />, v: true },
-  { group: "Version", key: "logs", label: "Logs", icon: <FileSearchOutlined />, v: true },
-  { group: "Account", key: "quota", label: "GPU quota", icon: <CloudServerOutlined />, multi: true },
-  { group: "Account", key: "ollama", label: "Ollama", icon: <RobotOutlined /> },
+const AREAS = [
+  { key: "overview", label: "Overview", icon: "overview" },
+  { key: "version", label: "Version workspace", icon: "versions" },
+  { key: "diff", label: "Compare versions", icon: "diff", multi: true },
+  { key: "ollama", label: "Ollama models", icon: "ollama" },
+  { key: "quota", label: "GPU quota", icon: "quota", multi: true },
 ];
+const TABS = [
+  { key: "sessions", label: "Sessions", icon: "sessions" },
+  { key: "runs", label: "Runs and metrics", icon: "runs" },
+  { key: "resources", label: "Resources", icon: "resources" },
+  { key: "io", label: "Inputs and outputs", icon: "io" },
+  { key: "deps", label: "Dependencies", icon: "deps" },
+  { key: "logs", label: "Logs", icon: "logs" },
+];
+const PAGES = [...AREAS.filter((a) => a.key !== "version"), ...TABS];
+const isTab = (p) => TABS.some((t) => t.key === p);
+const THEMES = { dark: { next: "light", icon: "moon", label: "Dark" }, light: { next: "auto", icon: "sun", label: "Light" }, auto: { next: "dark", icon: "auto", label: "Match system" } };
+const typing = (e) => /^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || "") || (e.target && e.target.isContentEditable);
 
-function Nav({ ov, page, go, quota, ollama }) {
-  const groups = [...new Set(PAGES.map((p) => p.group))];
-  return (
-    <nav className="k-nav">
-      <div className="k-brand"><img src="/logo.svg" alt="" /><div><b>kenv</b><small>console</small></div></div>
-      {groups.map((g) => (
-        <div key={g} className="k-nav-group">
-          <div className="k-nav-label">{g}</div>
-          {PAGES.filter((p) => p.group === g && !(ov.only && p.multi)).map((p) => (
-            <button type="button" key={p.key} className={`k-nav-item ${page === p.key ? "on" : ""}`} onClick={() => go(p.key)}>
-              {p.icon}<span>{p.label}</span>
-              {p.key === "ollama" && ollama ? <i className="k-badge">{ollama}</i> : null}
-            </button>))}
-        </div>))}
-      <div className="k-nav-foot">
-        {quota ? (
-          <Tooltip title="GPU hours this week, estimated from kenv's own session logs" placement="right">
-            <div className="k-meter">
-              <div className="t"><span>GPU week</span><b>{quota.used_h.toFixed(1)} / {quota.limit_h} h</b></div>
-              <div className="bar"><i className={quota.pct >= 100 ? "bad" : quota.pct >= Math.min(...quota.warn) ? "warn" : ""} style={{ width: `${Math.min(100, quota.pct)}%` }} /></div>
-            </div>
-          </Tooltip>) : null}
-        <div className="k-ver">kenv {ov.kenv}</div>
-      </div>
-    </nav>
-  );
-}
-
-function Rail({ rows, version, active, pick }) {
+// ---------------------------------------------------------------- explorer: every version, grouped by branch
+function Explorer({ ov, liveIn, rows, version, pick, onClose }) {
   const [q, setQ] = useState("");
-  const shown = [...rows].reverse().filter((r) => !q || `${r.version} ${r.name || ""} ${r.branch} ${(r.tags || []).join(" ")}`.toLowerCase().includes(q.toLowerCase()));
+  const groups = useMemo(() => {
+    const order = [...new Set([...ov.branches.map((b) => b.name), ...rows.map((r) => r.branch)])];
+    const hit = (r) => !q || `${r.version} ${r.name || ""} ${r.branch} ${r.message || ""} ${(r.tags || []).join(" ")}`.toLowerCase().includes(q.toLowerCase());
+    return order.map((b) => ({ name: b, items: rows.filter((r) => r.branch === b && hit(r)).reverse() })).filter((g) => g.items.length);
+  }, [ov, rows, q]);
   return (
-    <aside className="k-rail">
-      <div className="k-rail-head"><span>Versions</span><Text type="secondary">{rows.length}</Text></div>
-      {rows.length > 6 ? <div style={{ padding: "0 10px 8px" }}><Input size="small" allowClear placeholder="Filter" value={q} onChange={(e) => setQ(e.target.value)} /></div> : null}
-      <div className="k-rail-list">
-        {shown.map((r) => {
-          const m = Object.entries(r.metrics || {})[0];
-          return (
-            <button type="button" key={r.version} className={`k-vitem ${r.version === version ? "on" : ""}`} onClick={() => pick(r.version)}>
-              <div className="l1"><b>{r.version}</b>{r.name ? <span className="nm">{r.name}</span> : null}{r.version === active ? <i className="k-dot" title="active" /> : null}</div>
-              <div className="l2"><BranchesOutlined /> {r.branch}<span>·</span>{ago(r.last_used)}{m ? <><span>·</span>{m[0]} {num(m[1])}</> : null}</div>
-              {(r.tags || []).length ? <div className="l3">{r.tags.map((t) => <em key={t}>{t}</em>)}</div> : null}
-            </button>);
-        })}
+    <aside className="explorer" aria-label="Versions">
+      <div className="ex-head">
+        <div className="proj" title={ov.project}>{ov.project}</div>
+        <button type="button" className="iconbtn" title="Hide the explorer (Ctrl+B)" aria-label="Hide the explorer" onClick={onClose}><Icon name="sidebar" size={15} /></button>
+      </div>
+      <div className="ex-sub"><span>Versions</span><span className="count">{rows.length}</span></div>
+      {rows.length > 6 ? (
+        <label className="search ex-filter"><Icon name="search" size={14} /><input type="search" value={q} placeholder="Filter versions" aria-label="Filter versions" onChange={(e) => setQ(e.target.value)} /></label>) : null}
+      <div className="ex-list">
+        {groups.map((g) => (
+          <div className="ex-group" key={g.name}>
+            <div className="ex-branch"><Branch name={g.name} />{g.name === ov.branch ? <span className="dim">current</span> : null}</div>
+            {g.items.map((r) => {
+              const m = Object.entries(r.metrics || {})[0];
+              return (
+                <button type="button" key={r.version} className={`ex-item ${r.version === version ? "on" : ""}`} aria-current={r.version === version ? "true" : undefined} onClick={() => pick(r.version)}>
+                  <i className={`vdot ${liveIn.includes(r.version) ? "live" : r.active ? "active" : ""}`} title={liveIn.includes(r.version) ? "A session is running in this version" : r.active ? "Active version" : undefined} />
+                  <span className="l1"><b>{r.version}</b>{r.name ? <span className="nm">{r.name}</span> : null}<time title={when(r.last_used)}>{ago(r.last_used)}</time></span>
+                  <span className="l2">{r.message || (r.committed ? "No commit message" : "Never committed")}</span>
+                  {m || (r.tags || []).length ? <span className="l3">{(r.tags || []).map((t) => <em key={t}>{t}</em>)}{m ? <span className="mt">{m[0]} {num(m[1])}</span> : null}</span> : null}
+                </button>);
+            })}
+          </div>))}
+        {groups.length === 0 ? <div className="ex-none">{rows.length ? "No version matches the filter" : "No versions yet"}</div> : null}
       </div>
     </aside>
   );
 }
 
-function Dashboard({ mode, setMode }) {
+// ---------------------------------------------------------------- session strip: every session of the project, in order
+function Strip({ timeline, rows, version, pick }) {
+  const box = useRef(null);
+  const groups = useMemo(() => {
+    const out = [];
+    timeline.forEach((s) => {
+      const g = out[out.length - 1];
+      if (g && g.version === s.version) g.items.push(s); else out.push({ version: s.version, items: [s] });
+    });
+    return out;
+  }, [timeline]);
+  useEffect(() => { if (box.current) box.current.scrollLeft = box.current.scrollWidth; }, [timeline.length]);
+  const idx = rows.findIndex((r) => r.version === version);
+  const step = (d) => { const r = rows[idx + d]; if (r) pick(r.version); };
+  const width = (s) => Math.round(Math.max(8, Math.min(72, 8 + Math.sqrt((s.duration_s || 0) / 60) * 7)));
+  return (
+    <div className="strip" aria-label="Sessions across the project">
+      <div className="strip-ctl">
+        <button type="button" className="iconbtn" disabled={idx <= 0} onClick={() => step(-1)} title="Previous version ( [ )" aria-label="Previous version"><Icon name="left" size={14} /></button>
+        <span className="pos"><b>{version || "-"}</b><span className="dim">{idx >= 0 ? `${idx + 1} of ${rows.length}` : ""}</span></span>
+        <button type="button" className="iconbtn" disabled={idx < 0 || idx >= rows.length - 1} onClick={() => step(1)} title="Next version ( ] )" aria-label="Next version"><Icon name="right" size={14} /></button>
+      </div>
+      <div className="strip-track" ref={box}>
+        {groups.length === 0 ? <span className="dim strip-none">Sessions appear here once a kernel has run</span> : groups.map((g, gi) => (
+          <div className={`sgroup ${g.version === version ? "on" : ""}`} key={`${g.version}-${gi}`}>
+            <span className="sv">{g.version}</span>
+            <div className="sblocks">
+              {g.items.map((s) => (
+                <button type="button" key={s.sid || s.start} className={`sblock ${isGpu(s.gpu) ? "gpu" : "cpu"} ${s.state === "running" ? "run" : ""}`} style={{ width: width(s) }}
+                  onClick={() => pick(g.version, "sessions")}
+                  title={`${g.version}, ${when(s.start)}\n${dur(s.duration_s)} on ${isGpu(s.gpu) ? "GPU " + s.gpu : "CPU"}${s.kind ? ", " + s.kind.replace("-", " ") : ""}\n${s.state === "running" ? "running now" : s.ended_by ? "ended: " + s.ended_by : s.state}`}
+                  aria-label={`Session in ${g.version}, ${dur(s.duration_s)} on ${isGpu(s.gpu) ? "GPU" : "CPU"}, ${s.state === "running" ? "running now" : s.ended_by || s.state}`} />))}
+            </div>
+          </div>))}
+      </div>
+      <span className="legend"><i className="gpu" />GPU<i className="cpu" />CPU</span>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- command palette
+function Palette({ items, onClose }) {
+  const [q, setQ] = useState("");
+  const [at, setAt] = useState(0);
+  const list = useRef(null);
+  const shown = useMemo(() => {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    return items.filter((it) => words.every((w) => `${it.group} ${it.label} ${it.hint || ""}`.toLowerCase().includes(w))).slice(0, 60);
+  }, [items, q]);
+  useEffect(() => { setAt(0); }, [q]);
+  useEffect(() => { const el = list.current && list.current.querySelector(".on"); if (el) el.scrollIntoView({ block: "nearest" }); }, [at]);
+  const run = (it) => { if (it) { onClose(); it.run(); } };
+  const onKey = (e) => {
+    if (e.key === "Escape") { e.preventDefault(); onClose(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); setAt((a) => Math.min(shown.length - 1, a + 1)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setAt((a) => Math.max(0, a - 1)); }
+    else if (e.key === "Enter") { e.preventDefault(); run(shown[at]); }
+  };
+  let last = null;
+  return (
+    <div className="scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+        <label className="pal-in"><Icon name="search" /><input autoFocus value={q} placeholder="Go to a page, open a version, copy a command" aria-label="Search commands" onChange={(e) => setQ(e.target.value)} onKeyDown={onKey} /><kbd>Esc</kbd></label>
+        <div className="pal-list" ref={list} role="listbox">
+          {shown.map((it, i) => {
+            const head = it.group !== last ? <div className="pal-group" key={`g-${it.group}`}>{it.group}</div> : null;
+            last = it.group;
+            return (
+              <React.Fragment key={`${it.group}-${it.label}`}>
+                {head}
+                <button type="button" role="option" aria-selected={i === at} className={`pal-item ${i === at ? "on" : ""}`} onMouseEnter={() => setAt(i)} onClick={() => run(it)}>
+                  <Icon name={it.icon} size={15} /><span className="lb">{it.label}</span>{it.hint ? <span className="hint">{it.hint}</span> : null}
+                </button>
+              </React.Fragment>);
+          })}
+          {shown.length === 0 ? <div className="pal-none">Nothing matches "{q}"</div> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- the workspace
+function VersionHead({ cur }) {
+  return (
+    <div className="vhead">
+      <div className="vtitle">
+        <h2>{cur.version}{cur.name ? <span>{cur.name}</span> : null}</h2>
+        <Tags>
+          {cur.active ? <State tone="good">active</State> : null}
+          <Branch name={cur.branch} />
+          {cur.accelerator ? <Tag>{cur.accelerator}</Tag> : null}
+          {(cur.tags || []).map((t) => <Tag key={t} icon="tag">{t}</Tag>)}
+          {cur.auto ? <Tag>auto-save</Tag> : null}
+        </Tags>
+      </div>
+      <p className="vmsg">{cur.message || (cur.committed ? "No commit message" : "Not committed yet")}<span className="dim">{cur.committed ? `committed ${ago(cur.committed)}` : ""}</span><span className="dim">last used {ago(cur.last_used)}</span></p>
+      {Object.keys(cur.metrics || {}).length ? <Tags>{Object.entries(cur.metrics).map(([k, v]) => <Metric key={k} name={k} value={num(v)} />)}</Tags> : null}
+    </div>
+  );
+}
+
+function Workspace({ mode, setMode }) {
   const ov = useApi("overview", {}, true, 15000);
   const rows = ov.data ? ov.data.versions : [];
   const hash = decodeURIComponent(window.location.hash.replace(/^#\/?/, "")).split("/");
-  const known = PAGES.some((p) => p.key === hash[0]) ? hash[0] : hash[0] === "versions" ? "overview" : "overview";
-  const [page, setPage] = useState(known);
+  const [page, setPage] = useState(PAGES.some((p) => p.key === hash[0]) ? hash[0] : "overview");
+  const [lastTab, setLastTab] = useState(isTab(hash[0]) ? hash[0] : "sessions");
   const [sel, setSel] = useState(hash[1] || null);
-  const [drawer, setDrawer] = useState(false);
+  const [explorer, setExplorer] = useState(() => store.get("kenv-ui-explorer", window.innerWidth > 900 ? "1" : "0") === "1");
+  const [palette, setPalette] = useState(false);
+  const [toast, setToast] = useState(null);
   const version = sel && rows.some((r) => r.version === sel) ? sel : ov.data ? (ov.data.only || ov.data.active || (rows.length ? rows[rows.length - 1].version : null)) : null;
+  const area = isTab(page) ? "version" : page;
   useEffect(() => { window.history.replaceState(null, "", `#/${page}${version ? "/" + version : ""}`); }, [page, version]);
-  const meta = PAGES.find((p) => p.key === page) || PAGES[0];
-  const det = useApi("version", { v: version }, !!version && !!meta.v, 15000);
+  useEffect(() => { if (isTab(page)) setLastTab(page); }, [page]);
+  useEffect(() => { if (!toast) return undefined; const t = setTimeout(() => setToast(null), 1800); return () => clearTimeout(t); }, [toast]);
+
+  const det = useApi("version", { v: version }, !!version && area === "version", 15000);
   const quotaQ = useApi("quota", {}, !!(ov.data && !ov.data.only), 60000);
   const olQ = useApi("ollama", {}, !!ov.data, 30000);
-  const go = useCallback((p) => { setPage(p); setDrawer(false); }, []);
-  const pick = useCallback((v, p) => { if (v) setSel(v); if (p) setPage(p); }, []);
-  if (ov.error) return <div style={{ padding: 24 }}><Fail error={ov.error} /></div>;
-  if (!ov.data) return <div className="k-center" style={{ minHeight: "100vh" }}><Spin size="large" /></div>;
+
+  const go = useCallback((p) => setPage(p === "version" ? lastTab : p), [lastTab]);
+  const pick = useCallback((v, p) => {
+    if (v) setSel(v);
+    setPage((cur) => p || (isTab(cur) ? cur : lastTab));
+    if (window.innerWidth <= 900) setExplorer(false);
+  }, [lastTab]);
+  const toggleExplorer = useCallback(() => setExplorer((x) => { store.set("kenv-ui-explorer", x ? "0" : "1"); return !x; }), []);
+  const reload = useCallback(() => { ov.reload(); det.reload(); quotaQ.reload(); olQ.reload(); setToast("Reloaded"); }, [ov, det, quotaQ, olQ]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((x) => !x); return; }
+      if (mod && e.key.toLowerCase() === "b") { e.preventDefault(); toggleExplorer(); return; }
+      if (typing(e) || mod || e.altKey || palette) return;
+      if (e.key === "[" || e.key === "]") {
+        const i = rows.findIndex((r) => r.version === version);
+        const r = rows[i + (e.key === "]" ? 1 : -1)];
+        if (r) { e.preventDefault(); setSel(r.version); }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rows, version, palette, toggleExplorer]);
+
   const o = ov.data;
+  const commands = useMemo(() => {
+    if (!o) return [];
+    const say = (text) => async () => setToast((await copyText(text)) ? "Copied to the clipboard" : "Could not copy");
+    const first = olQ.data && olQ.data.dataset && (olQ.data.dataset.models || []).length ? olQ.data.dataset.models[0].name : "qwen2.5-coder:7b";
+    return [
+      ...PAGES.filter((p) => !(o.only && p.multi)).map((p) => ({ group: "Go to", label: p.label, icon: p.icon, hint: isTab(p.key) ? version || "" : "", run: () => setPage(p.key) })),
+      ...[...rows].reverse().map((r) => ({ group: "Open version", label: `${r.version}${r.name ? " " + r.name : ""}`, icon: "versions", hint: r.message || r.branch, run: () => pick(r.version) })),
+      { group: "View", label: explorer ? "Hide the explorer" : "Show the explorer", icon: "sidebar", hint: "Ctrl+B", run: toggleExplorer },
+      { group: "View", label: "Reload the data", icon: "reload", run: reload },
+      ...Object.entries(THEMES).map(([k, t]) => ({ group: "View", label: `Theme: ${t.label}`, icon: t.icon, hint: mode === k ? "current" : "", run: () => setMode(k) })),
+      ...[["Start a session in this folder", "kenv init"], ["Run a script on Kaggle", "kenv run train.py"], ["Commit a version", 'kenv commit -m "message"'],
+        ["Kernel usage", "kenv status"], ["Build Ollama models on Kaggle", `kenv ollama dataset build --model ${first}`], ["Serve a model on a Kaggle GPU", `kenv ollama serve --model ${first}`]]
+        .map(([label, cmd]) => ({ group: "Copy a terminal command", label, icon: "copy", hint: cmd, run: say(cmd) })),
+    ];
+  }, [o, rows, version, explorer, mode, olQ.data, pick, reload, toggleExplorer, setMode]);
+
+  if (ov.error && !o) return <div className="boot"><img src="/logo.svg" alt="" /><Fail error={ov.error} /></div>;
+  if (!o) return <div className="boot"><img src="/logo.svg" alt="" /><Spinner label="Loading the project" /></div>;
+
   const quota = quotaQ.data;
-  const nModels = olQ.data && olQ.data.dataset ? (olQ.data.dataset.models || []).length : 0;
+  const running = (o.timeline || []).filter((s) => s.state === "running");   // kenv sessions and `kenv ollama serve` alike
+  const live = o.live || running.length > 0;
   const cur = rows.find((r) => r.version === version);
-  const panel = (fn) => <Wait q={det}>{(d) => (<><Fail error={d.core_error} />{fn(d)}</>)}</Wait>;
+  const meta = PAGES.find((p) => p.key === page) || PAGES[0];
+  const nModels = olQ.data && olQ.data.dataset ? (olQ.data.dataset.models || []).length : 0;
+  const panel = (fn) => <Wait q={det}>{(d) => (d.version === version ? <><Fail error={d.core_error} />{fn(d)}</> : <div className="center"><Spinner /></div>)}</Wait>;
   const body = {
-    overview: () => <Overview ov={o} rows={rows} version={version} pick={pick} quota={quota} ollama={olQ.data} />,
+    overview: () => <Overview ov={o} live={live} rows={rows} version={version} pick={pick} quota={quota} ollama={olQ.data} />,
     sessions: () => panel((d) => <Sessions d={d} />),
     runs: () => panel((d) => <Runs d={d} rows={rows} />),
     resources: () => panel((d) => <Resources d={d} rows={rows} />),
@@ -652,34 +252,76 @@ function Dashboard({ mode, setMode }) {
     quota: () => <Quota q={quota} />,
     ollama: () => <Ollama q={olQ} />,
   }[page];
-  const nav = <Nav ov={o} page={page} go={go} quota={quota} ollama={nModels} />;
+  const theme = THEMES[mode] || THEMES.dark;
+  const noVersions = rows.length === 0 && page !== "ollama" && page !== "quota";
+
   return (
-    <div className={`k-shell ${meta.v ? "with-rail" : ""}`}>
-      <div className="k-nav-wrap">{nav}</div>
-      <Drawer open={drawer} onClose={() => setDrawer(false)} placement="left" width={232} styles={{ body: { padding: 0 } }} closable={false}>{nav}</Drawer>
-      {meta.v && rows.length ? <Rail rows={rows} version={version} active={o.active} pick={(v) => setSel(v)} /> : null}
-      <main className="k-main">
-        <header className="k-top">
-          <Button className="k-burger" type="text" icon={<MenuOutlined />} onClick={() => setDrawer(true)} aria-label="Menu" />
-          <div className="k-crumb">
-            <span className="proj">{o.project}</span>
-            <span className="sep">/</span><span className="pg">{meta.label}</span>
-            {meta.v && cur ? <><span className="sep">/</span><span className="ver">{vlabel(cur)}</span></> : null}
+    <div className={`app ${explorer ? "" : "no-explorer"}`}>
+      <nav className="activity" aria-label="Areas">
+        <img className="logo" src="/logo.svg" alt="kenv" />
+        {AREAS.filter((a) => !(o.only && a.multi)).map((a) => (
+          <button type="button" key={a.key} className={`act ${area === a.key ? "on" : ""}`} title={a.label} aria-label={a.label} aria-current={area === a.key ? "page" : undefined} onClick={() => go(a.key)}>
+            <Icon name={a.icon} size={18} />
+            {a.key === "ollama" && nModels ? <i className="badge">{nModels}</i> : null}
+          </button>))}
+        <span className="grow" />
+        <button type="button" className="act" title="Command palette (Ctrl+K)" aria-label="Open the command palette" onClick={() => setPalette(true)}><Icon name="cmd" size={18} /></button>
+        <button type="button" className="act" title="Reload the data" aria-label="Reload the data" onClick={reload}><Icon name="reload" size={18} /></button>
+      </nav>
+
+      {explorer ? <Explorer ov={o} liveIn={live ? (running.length ? running.map((s) => s.version) : [o.active]) : []} rows={rows} version={version} pick={pick} onClose={toggleExplorer} /> : null}
+      {explorer ? <div className="ex-scrim" onClick={toggleExplorer} /> : null}
+
+      <main className="work">
+        <header className="work-head">
+          {!explorer ? <button type="button" className="iconbtn" title="Show the explorer (Ctrl+B)" aria-label="Show the explorer" onClick={toggleExplorer}><Icon name="sidebar" size={15} /></button> : null}
+          <div className="crumb">
+            <span className="proj">{o.project}</span><Icon name="right" size={11} />
+            <span className={area === "version" && cur ? "" : "here"}>{area === "version" ? "Versions" : meta.label}</span>
+            {area === "version" && cur ? <><Icon name="right" size={11} /><span className="here">{cur.version}{cur.name ? ` ${cur.name}` : ""}</span></> : null}
           </div>
-          <span className="k-branch"><BranchesOutlined /> {o.branch}</span>
-          {o.live ? <span className="k-live"><i /> session running</span> : null}
-          {o.only ? <Tag color="gold">single version view</Tag> : null}
+          {o.only ? <Tag>single version view</Tag> : null}
           <span className="grow" />
-          {meta.v && rows.length ? (
-            <Select className="k-vsel" size="small" style={{ minWidth: 180 }} value={version} onChange={setSel} disabled={!!o.only}
-              options={[...rows].reverse().map((r) => ({ value: r.version, label: vlabel(r) + (r.active ? " · active" : "") }))} />) : null}
-          <Segmented size="small" value={mode} onChange={setMode} options={[{ label: "Auto", value: "auto" }, { label: "Light", value: "light" }, { label: "Dark", value: "dark" }]} />
-          <Tooltip title="Reload"><Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => { ov.reload(); det.reload(); quotaQ.reload(); olQ.reload(); }} /></Tooltip>
+          {live ? <State tone="live">Session running</State> : null}
+          <button type="button" className="palbtn" onClick={() => setPalette(true)}><Icon name="search" size={14} /><span>Search or jump to</span><kbd>Ctrl K</kbd></button>
         </header>
-        <div className="k-page">
-          {rows.length === 0 && page !== "ollama" && page !== "quota" ? <Panel><Empty description="No versions yet: `kenv init` creates v1." /></Panel> : body()}
+
+        {area === "version" && !noVersions ? (
+          <div className="tabs" role="tablist" aria-label="Version pages">
+            {TABS.map((t) => (
+              <button type="button" key={t.key} role="tab" aria-selected={page === t.key} className={`tab ${page === t.key ? "on" : ""}`} onClick={() => setPage(t.key)}>
+                <Icon name={t.icon} size={14} />{t.label}
+              </button>))}
+          </div>) : null}
+
+        <div className={`work-body ${page === "logs" ? "tall" : ""}`} key={area === "version" ? "version" : page}>
+          {ov.error ? <Fail error={`The dashboard server stopped answering (${ov.error}). Showing the last data it sent.`} /> : null}
+          {noVersions ? <Pane><Empty>No versions yet. Run <code>kenv init</code> in this folder to create v1.</Empty></Pane> : (<>
+            {area === "version" && cur ? <VersionHead cur={cur} /> : null}
+            {body()}
+          </>)}
         </div>
+
+        {(area === "version" || area === "overview") && rows.length ? <Strip timeline={o.timeline || []} rows={rows} version={version} pick={pick} /> : null}
       </main>
+
+      <footer className="status">
+        <Branch name={o.branch} />
+        <span>{o.active ? `Active ${o.active}` : "No active version"}</span>
+        <span className="hide-s">{plural(rows.length, "version")}</span>
+        <span className="grow" />
+        {quota ? (
+          <button type="button" className="sbtn quota" onClick={() => setPage("quota")} title="GPU hours this week, estimated from kenv's own session logs">
+            <span>GPU {quota.used_h.toFixed(1)} of {quota.limit_h} h</span>
+            <Meter pct={quota.pct} tone={quota.pct >= 100 ? "bad" : quota.pct >= Math.min(...quota.warn) ? "warn" : ""} label="GPU hours used this week" />
+          </button>) : null}
+        <span className="hide-s" title={when(o.generated)}>Read {ago(o.generated)}</span>
+        <button type="button" className="sbtn" onClick={() => setMode(theme.next)} title={`Theme: ${theme.label}. Click to switch.`}><Icon name={theme.icon} size={13} />{theme.label}</button>
+        <span>kenv {o.kenv}</span>
+      </footer>
+
+      {palette ? <Palette items={commands} onClose={() => setPalette(false)} /> : null}
+      {toast ? <div className="toast" role="status">{toast}</div> : null}
     </div>
   );
 }
@@ -687,20 +329,12 @@ function Dashboard({ mode, setMode }) {
 function App() {
   const mq = useMemo(() => window.matchMedia("(prefers-color-scheme: dark)"), []);
   const [sys, setSys] = useState(mq.matches);
-  const [mode, setModeRaw] = useState(store.get("kenv-ui-theme", "auto"));
+  const [mode, setModeRaw] = useState(() => { const m = store.get("kenv-ui-theme", "dark"); return THEMES[m] ? m : "dark"; });
   useEffect(() => { const f = (e) => setSys(e.matches); mq.addEventListener("change", f); return () => mq.removeEventListener("change", f); }, [mq]);
   const dark = mode === "dark" || (mode === "auto" && sys);
   useEffect(() => { document.documentElement.dataset.theme = dark ? "dark" : "light"; }, [dark]);
-  const setMode = (m) => { setModeRaw(m); store.set("kenv-ui-theme", m); };
-  return (
-    <ConfigProvider theme={{
-      algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
-      token: { colorPrimary: dark ? "#8b8cf8" : "#5b5bd6", colorLink: dark ? "#8b8cf8" : "#5b5bd6", colorInfo: dark ? "#8b8cf8" : "#5b5bd6", borderRadius: 6, fontSize: 13, colorBgContainer: dark ? "#161a23" : "#ffffff", colorBgLayout: dark ? "#0f1218" : "#f6f7fb" },
-      components: { Table: { headerBg: "transparent", cellPaddingBlockSM: 7 }, Tag: { defaultBg: "transparent" } },
-    }}>
-      <Dashboard mode={mode} setMode={setMode} />
-    </ConfigProvider>
-  );
+  const setMode = useCallback((m) => { setModeRaw(m); store.set("kenv-ui-theme", m); }, []);
+  return <Workspace mode={mode} setMode={setMode} />;
 }
 
 createRoot(document.getElementById("root")).render(<App />);

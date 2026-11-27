@@ -1,19 +1,16 @@
 {
   "name": "kenv-ui",
   "private": true,
-  "version": "1.7.0",
-  "description": "Dashboard for `kenv ui` (React + Ant Design). `npm run build` writes ../kenv_ui, the folder kenv serves.",
+  "version": "1.8.0",
+  "description": "Dashboard for `kenv ui` (React, no UI kit). `npm run build` writes ../kenv_ui, the folder kenv serves.",
   "scripts": {
     "build": "node build.mjs"
   },
   "dependencies": {
-    "antd": "^5.22.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "recharts": "^2.13.0",
-    "@ant-design/icons": "^5.6.1"
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
   },
   "devDependencies": {
-    "esbuild": "^0.24.0"
+    "esbuild": "^0.28.0"
   }
 }

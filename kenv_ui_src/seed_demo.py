@@ -85,7 +85,7 @@ v4 = proj.new_version("scratch"); proj.set_active("v3")
 k.QUOTA_FILE.parent.mkdir(parents=True, exist_ok=True)
 k.write_json(k.QUOTA_FILE, {"weekly_gpu_hours": 30.0, "warn": [80, 95], "projects": [str(root)]})
 # `kenv ollama dataset build`: the models dataset + two logged builds (one failed)
-proj.save_ollama({"dataset": {"ref": "adaeze/ollama-models", "updated": k.iso(now - 2 * H), "upload_method": "local",
+proj.save_ollama({"dataset": {"ref": "adaeze/ollama-models", "updated": k.iso(now - 2 * H), "upload_method": "kagglehub", "store": "dataset",
                               "builder": "adaeze/ollama-kenv-builder", "tar_bytes": 9_480_000_000, "ollama_version": "0.12.6",
                               "models": [{"name": "qwen2.5-coder:7b", "size": 4_683_087_332, "parameter_size": "7.6B", "quantization": "Q4_K_M", "family": "qwen2", "source": "pull"},
                                          {"name": "llama3.2:3b", "size": 2_019_393_189, "parameter_size": "3.2B", "quantization": "Q4_K_M", "family": "llama", "source": "pull"},
