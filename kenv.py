@@ -9064,13 +9064,13 @@ def install_litellm():
     done = False
     if sh("pip install -q uv", check=False)[0] == 0 and shutil.which("uv"):   # uv is several times faster than pip here
         if sh("uv venv --python %s %s" % (sys.executable, VENV), check=False)[0] == 0:
-            done = sh("uv pip install --python %s 'litellm[proxy,extra_proxy]'" % py, check=False)[0] == 0
+            done = sh("uv pip install --python %s 'litellm[proxy,extra_proxy]' prisma" % py, check=False)[0] == 0   # prisma: the proxy's DB client, not pulled in by litellm
         if not done:
             log("uv could not install it - using pip instead")
             shutil.rmtree(VENV, ignore_errors=True)
     if not done:
         sh("%s -m venv %s" % (sys.executable, VENV))
-        sh("%s -m pip install -q 'litellm[proxy,extra_proxy]'" % py)
+        sh("%s -m pip install -q 'litellm[proxy,extra_proxy]' prisma" % py)
     STATE["has_ui"] = bool(glob.glob(VENV + "/lib/python*/site-packages/litellm/proxy/_experimental/out/index.html"))
     if not STATE["has_ui"]:
         log("this litellm build ships no admin UI - the API (/v1, /model/new, /key/generate) works without it")
@@ -9110,6 +9110,20 @@ def start_postgres():
     sql = "CREATE ROLE llmproxy LOGIN PASSWORD '%s';\nCREATE DATABASE litellm OWNER llmproxy;\n" % CFG["pg_password"]   # stdin: never in a command line
     pg_run([b + "/psql", "-h", PG + "/sock", "-p", str(PG_PORT), "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"], input=sql)
     return "postgresql://llmproxy:%s@127.0.0.1:%d/litellm" % (CFG["pg_password"], PG_PORT)
+
+
+def generate_prisma(dburl):
+    """The proxy needs the Prisma client and its engine binaries. `pip install` only ships the package, so generate them
+    here (needs the venv's bin on PATH and internet), instead of leaving it to the proxy's own startup."""
+    stage("prisma", "generating the Prisma client")
+    schemas = glob.glob(VENV + "/lib/python*/site-packages/litellm/proxy/schema.prisma")
+    if not schemas:
+        raise RuntimeError("this litellm build has no proxy/schema.prisma, so the database client cannot be generated")
+    env = dict(os.environ, DATABASE_URL=dburl, PATH=VENV + "/bin:" + os.environ.get("PATH", ""))
+    sh("%s/bin/prisma generate --schema %s" % (VENV, schemas[0]), env)
+    rc, out = sh("%s/bin/python -c 'from prisma import Prisma; print(\"prisma client ok\")'" % VENV, env, check=False)
+    if rc != 0:
+        raise RuntimeError("the Prisma client was generated but cannot be imported: " + out[-500:])
 
 
 def stop_postgres():
@@ -9156,7 +9170,8 @@ def tunnel():
 
 def start_litellm(url, dburl):
     env = dict(os.environ, LITELLM_MASTER_KEY=CFG["master_key"], LITELLM_SALT_KEY=CFG["salt_key"], DATABASE_URL=dburl,
-               STORE_MODEL_IN_DB="True", UI_USERNAME="admin", UI_PASSWORD=CFG["master_key"], PROXY_BASE_URL=url)
+               STORE_MODEL_IN_DB="True", UI_USERNAME="admin", UI_PASSWORD=CFG["master_key"], PROXY_BASE_URL=url,
+               PATH=VENV + "/bin:" + os.environ.get("PATH", ""))   # the proxy runs `prisma` from the venv; it must be on PATH
     logf = open(LLOG, "ab")
     return subprocess.Popen([VENV + "/bin/litellm", "--host", "127.0.0.1", "--port", str(PORT)], env=env,
                             stdout=logf, stderr=subprocess.STDOUT, cwd=BASE)
@@ -9225,6 +9240,7 @@ def main():
         stage("boot", "CPU kernel, %s cores" % os.cpu_count())
         ver = install_litellm()
         dburl = start_postgres()
+        generate_prisma(dburl)
         stage("tunnel", "starting cloudflared")
         get_cloudflared()
         cfp, url = tunnel()
