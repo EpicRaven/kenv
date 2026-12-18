@@ -21,7 +21,7 @@ kenv starts a Kaggle kernel on demand, gives you a Jupyter URL for your local no
 6. [Verify the setup](#verify-the-setup)
 7. [Quick start](#quick-start)
 8. [Feature walkthroughs](#feature-walkthroughs)
-9. [Ollama on Kaggle (models dataset and dev session)](#ollama-models-dataset)
+9. [LiteLLM gateway on Kaggle](#litellm-gateway-on-kaggle)
 10. [Command reference](#command-reference)
 11. [Using kenv from code](#using-kenv-from-code)
 12. [The dashboard (`kenv ui`)](#the-dashboard-kenv-ui)
@@ -62,8 +62,8 @@ Kaggle gives free CPU and GPU time, but using it from a laptop normally means up
 | **In-code API** | `import kenv` on the kernel: `kenv.cli(...)`, `kenv.metric(...)`, `kenv.log(...)`, `kenv.timed(...)`. |
 | **Shim** | `from kenv_shim import kenv` keeps your code working where kenv does not exist (CI, GitHub, a teammate's laptop). |
 | **Clip / unclip** | Comment out every kenv statement before sharing code, and restore them afterwards. |
-| **Dashboard** | `kenv ui` opens a local, read-only workspace in your browser, laid out like an IDE: version explorer, tabbed pages (sessions, metrics, resource charts, I/O map, dependency lock, logs), diffs, GPU quota, the Ollama page, a session strip and a command palette. |
-| **Ollama on Kaggle** | `kenv ollama dataset build` builds and stores Ollama models on Kaggle (nothing is downloaded to your machine); `kenv ollama serve` runs them on a Kaggle GPU behind a tunnel URL for Cline and similar tools. |
+| **Dashboard** | `kenv ui` opens a local, read-only workspace in your browser, laid out like an IDE: version explorer, tabbed pages (sessions, metrics, resource charts, I/O map, dependency lock, logs), diffs, GPU quota, the LiteLLM page, a session strip and a command palette. |
+| **LiteLLM on Kaggle** | `kenv litellm serve` runs LiteLLM's quickstart (gateway + PostgreSQL + admin UI) on a Kaggle kernel behind a tunnel URL, with a master key, salt key and database password that are new on every run and shown in `kenv ui`. |
 | **Lazy local access** *(experimental)* | `kenv init --lazy-local` lets the kernel read heavy files from your machine on demand through a tunnel, instead of uploading them. |
 
 ---
@@ -1078,101 +1078,33 @@ kenv logs --errors          # see what went wrong
 
 ---
 
-## Ollama models dataset
+## LiteLLM gateway on Kaggle
 
-Build Ollama models on Kaggle and keep them there, so a Kaggle dev session never downloads them again. **The models never pass through your machine**: the build runs in a Kaggle kernel and the result is stored on Kaggle.
-
-```bash
-kenv ollama dataset build --model qwen2.5-coder:7b              # creates <you>/ollama-models
-kenv ollama dataset build --model llama3.2:3b                   # adds a NEW VERSION that keeps qwen2.5-coder
-kenv ollama dataset add-gguf ./my-model.gguf --name my-model    # import a local GGUF (a Modelfile is generated)
-kenv ollama dataset                                             # what is stored (from .kenv/ollama.json)
-```
-
-How a build works:
-
-1. kenv pushes a CPU-only, internet-on builder kernel (`<you>/ollama-kenv-builder`). It installs `zstd`, `pciutils` and Ollama, runs `ollama serve` and pulls each model. Models and the tar live on the kernel's scratch disk (`/kaggle/tmp` or `/tmp`, whichever has more room), not in `/kaggle/working`, which Kaggle caps at about 20 GB. Before each pull the kernel checks the model's size against free disk, and a full disk is reported with the numbers. The builder logs its free disk at the start.
-2. It packs the models folder into `ollama_models.tar` and writes `manifest.json` (models, sizes, quantization).
-3. The kernel stores both on Kaggle itself (see the table below). If the dataset already exists, the builder attaches it, unpacks the models already in it, and uploads a new version with everything (a Kaggle dataset version replaces all files).
-4. The kernel sends its result back through the relay, so kenv never has to download the kernel's output to learn how the build went. The dataset slug and model list are saved in `.kenv/ollama.json`, and the build is logged as a CPU session and a run in `core.toml`.
-
-**Where the models are stored** (`--upload auto`, the default, tries these in order):
-
-| Step | How | Result |
-|---|---|---|
-| 1. Kaggle Secrets | The secrets `KAGGLE_USERNAME` + `KAGGLE_KEY` are attached to the builder kernel, and the kernel uploads with the kaggle CLI | A private dataset. No size limit. |
-| 2. Session login | The kernel uploads with `kagglehub`, which is signed in by default inside a Kaggle kernel. Nothing to set up | A private dataset. No size limit. |
-| 3. Builder output | Neither upload worked, so the tar stays in the builder kernel's saved output | No dataset yet. `kenv ollama serve` attaches the builder's output instead, so a session still starts without a download. Holds about 19 GB at most and is replaced by the next build (kenv fetches the earlier models again on Kaggle, so none are lost). |
-
-In all three cases nothing is downloaded to your machine. kenv says which one happened, and `kenv ollama dataset` and the dashboard's Ollama page show it.
-
-| `--upload` | Meaning |
-|---|---|
-| `auto` (default) | Steps 1, 2, 3 above. |
-| `kernel` | Steps 1 and 2 only; the build fails if the kernel cannot upload a dataset. |
-| `output` | Step 3 only: keep the tar as the builder's output and make no dataset. |
-| `local` | The old behaviour, only when you ask for it: kenv downloads the tar into `.kenv/ollama-build/` on this machine and uploads it from your connection. Needs free disk for the whole tar. |
-
-To use step 1, open `https://www.kaggle.com/code/<you>/ollama-kenv-builder/edit`, go to **Add-ons → Secrets**, add `KAGGLE_USERNAME` and `KAGGLE_KEY`, attach them to the notebook, and run the build again. Your API key is then readable by code in that kernel. kenv keeps this one builder kernel between builds (`kenv --sweep` leaves it alone) so the attachment stays. `--verbose` prints every kaggle command.
-
-After a dataset upload kenv checks that the dataset is private and warns if it is not.
-
-Other options: `--name <dataset>` (default `ollama-models`), `--replace` (a version with only the listed models), `-f` (pull models that are already in the dataset again).
-
-> **Upgrading from 1.7:** earlier versions downloaded the tar to your machine whenever the Kaggle Secrets were not attached. If a build was interrupted back then, a leftover tar may still sit in `<project>/.kenv/ollama-build/`. It is safe to delete.
-
-### Dev session for Cline: `kenv ollama serve`
+`kenv litellm serve` is LiteLLM's own quickstart (gateway, PostgreSQL and admin UI) run on a Kaggle kernel instead of your machine, so it uses Kaggle's CPU, RAM and bandwidth. Kaggle kernels have no Docker, so the kernel does what the compose file does with pip and apt: it installs `litellm[proxy,extra_proxy]` into a clean virtualenv, installs and starts PostgreSQL, starts the proxy and puts a cloudflared quick tunnel in front of it.
 
 ```bash
-kenv ollama serve --model qwen2.5-coder:7b --gpu t4 --ctx 16384
+kenv litellm serve                     # starts the kernel and waits for the tunnel URL
+kenv litellm serve --out gateway.env   # also write the credentials to a .env file
+kenv litellm creds                     # print the credentials of the gateway running now (.env format)
 ```
 
-kenv pushes a GPU kernel with the models dataset attached (or the builder kernel's output, when the models are kept there), unpacks the models (no download), and starts `ollama serve` with `OLLAMA_HOST=0.0.0.0`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_KEEP_ALIVE=-1` and your context length. It loads the model into GPU memory, then opens a cloudflared quick tunnel. When the URL is up, kenv prints it with the Cline settings, tests `GET /api/tags` from your machine, saves it in `.kenv/ollama.json` and shows your GPU hours this week.
+When it is ready kenv prints the gateway URL, the OpenAI-compatible base URL (`<url>/v1`) and the admin UI address (`<url>/ui`, user `admin`, password = the master key). Add your provider keys in the admin UI under **Models -> Add Model**, or with the API (`POST <url>/model/new`). They live only in that session's database. Some litellm builds ship no admin UI; kenv detects that and prints the API route instead.
 
-In Cline: **API Provider** Ollama, tick **Use custom base URL** and paste the URL, pick the model, and set the **context window** to the same number as `--ctx`.
+### Credentials change on every run
 
-- Keep the terminal open. Ctrl-C or closing it deletes the kernel and clears the URL from `.kenv/ollama.json`. If this machine disappears (sleep, kill -9), the kernel stops itself `--idle` minutes later (default 20). Sessions are capped at 8 hours.
-- **Anyone with the URL can use the server**: it has no password. Do not share or commit it.
-- `--gpu t4` and `t4x2` are the same Kaggle machine (two T4s). `p100` and `l4` depend on what Kaggle offers your account.
-- A model that is not in the dataset stops with a clear message before any GPU time is used. `--pull` downloads it in that session only. If the dataset does not exist at all, the session falls back to `ollama pull` and says so.
-- The URL reaches you through the same relay as kenv sessions, because Kaggle only shows a kernel's log after it finishes.
+The quickstart writes a `.env` with `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` and `POSTGRES_PASSWORD`. kenv makes the same fields, **new on every run**, on your machine and hands them to the private kernel inside its script, never through the relay.
 
-### Listing, replacing and removing models
+- They are saved in `~/.kenv/litellm/` (mode 600), never in the project's `.kenv/` folder, which may be committed to git.
+- They are shown in `kenv ui` on the **LiteLLM** page and by `kenv litellm creds`.
+- They are deleted when the session ends. The kernel and its database are deleted then too, so they would open nothing.
+- Nothing the kernel prints or logs carries a credential (they are scrubbed from the kernel log).
 
-```bash
-kenv ollama dataset                                                   # what is in the dataset
-kenv ollama dataset build --model qwen2.5-coder:14b --replace         # a new version with ONLY these models
-curl https://<your-url>.trycloudflare.com/api/tags                    # what a running session serves
-```
+### Notes
 
-There is no command to remove a single model yet. Rebuild with `--replace` and list the models you want to keep, or delete the whole dataset on kaggle.com (dataset page → ⋮ / Settings → Delete) and remove the `"dataset"` block from `.kenv/ollama.json`. Each `add-gguf` also created a source dataset named `<you>/ollama-models-gguf-<model>`; delete those by hand when you no longer need them. `ollama rm` inside a serve session only affects that throwaway kernel.
-
-### Disk space and big models
-
-The builder keeps models and the packed tar on the kernel's scratch disk (`/kaggle/tmp` or `/tmp`), which is far larger than `/kaggle/working` (capped at about 20 GB because Kaggle saves it as output). The first progress line shows both, for example `disk: /kaggle/tmp/kenv_ollama: 1048.8 GB free ...; /kaggle/working: 19.5 GB free`. The scratch disk is shared by the host, so treat its free space as an upper bound.
-
-- When the kernel uploads the dataset itself (Kaggle Secrets or the session login), big datasets work.
-- When the tar is kept as the **builder's output**, all models together must pack to under about 19 GB, because the tar has to fit in `/kaggle/working`. A bigger build stops with that message; attach the secrets before adding big models.
-- A T4 x2 machine has 2 × 16 GB of GPU memory: models up to about 20 GB run split across both GPUs. Larger `--ctx` values need more memory.
-
-### If a build is interrupted
-
-Let a build run until it prints `Dataset ready` or `Models ready on Kaggle`. Ctrl-C only stops the waiting, not the build: the kernel keeps running and stores the models on Kaggle by itself. If you stopped waiting, **answer N** when kenv offers to delete the builder, then:
-
-- If the kernel uploaded a dataset, it exists on Kaggle but `.kenv/ollama.json` was not updated. Serve it directly with `kenv ollama serve --model <name>`, or run the build again to record it.
-- Otherwise run the build again.
-
-If kenv reports that it could not read the build's status (the relay did not deliver it and your kaggle CLI is too old to fetch a single output file), it stops without downloading anything. Update the CLI with `pip install -U kaggle` and run the build again.
-
-### Cline does not run commands by itself
-
-1. **Auto-approve is off.** In the Cline chat's auto-approve bar, tick *Execute safe commands* (or *Execute all commands*). Cline still asks when the model marks a command as needing approval.
-2. **The context window is too small.** Cline's system prompt alone is over 10,000 tokens. Start with `--ctx 32768` and set Cline's *Model context window* to the same number, because Cline sends it to Ollama as `num_ctx`.
-3. **The model is too small for Cline's tool format.** 7B models often describe a command instead of calling the tool. `qwen2.5-coder:14b`, `gpt-oss:20b` or `qwen2.5-coder:32b` fit on T4 x2 and follow it much better. Newer Cline versions may also offer a compact prompt for local models.
-
-### Using Groq instead
-
-Cline has a built-in **Groq** provider: create a key at console.groq.com (**API Keys**), pick *Groq* as the API Provider in Cline, paste the key and choose a model (Groq recommends `openai/gpt-oss-120b` for coding). Without the built-in provider, use *OpenAI Compatible* with base URL `https://api.groq.com/openai/v1`. Groq's free tier is rate-limited (HTTP 429 when exceeded).
+- Keep the terminal open. Ctrl-C, closing it or `kill` deletes the kernel, the database and the credentials.
+- The first start takes several minutes (pip, PostgreSQL and the database setup). Use `--startup <sec>` to wait longer and `--idle <min>` to change the idle shutdown.
+- The kernel needs Kaggle internet access (phone-verified account). The tunnel URL changes on every run.
+- Kaggle's weekly limits and the 8-hour session cap apply.
 
 ---
 
@@ -1247,10 +1179,8 @@ Commands are ordered from basic to advanced.
 | `kenv unclip hook` / `unhook` | Install or remove a pre-commit hook that comments out kenv lines in staged files. |
 | `kenv init --lazy-local [--tunnel cloudflared\|ngrok]` | *Experimental.* Let the kernel read heavy files from your machine on demand. |
 | `kenv init --idle <min> --startup <sec>` | Tune the idle shutdown (default 20 min) and kernel startup wait (default 900 s). |
-| `kenv ollama dataset build --model <name> [--model ...]` | Build Ollama models on Kaggle and store them there as a private dataset; a new version keeps the models already in it (`--replace` keeps only the listed ones, `--name <dataset>`, `--upload auto\|kernel\|output\|local`, `-f`). Nothing is downloaded to your machine unless you pass `--upload local`. |
-| `kenv ollama dataset add-gguf <file.gguf> --name <model>` | Upload a local GGUF with a generated Modelfile and import it into the models dataset. |
-| `kenv ollama dataset` | List the models in the dataset (from `.kenv/ollama.json`). |
-| `kenv ollama serve [--model X] [--gpu t4\|t4x2\|p100\|l4] [--ctx N]` | GPU dev session: Ollama on Kaggle behind a tunnel URL, printed with the Cline settings (`--pull`, `--idle`, `--dataset`). |
+| `kenv litellm serve [--name <session>] [--out <file.env>] [--idle <min>] [--startup <sec>]` | LiteLLM gateway (proxy, PostgreSQL, admin UI) on a Kaggle kernel behind a tunnel URL. New credentials on every run. |
+| `kenv litellm creds` | Print the credentials of the gateway that is running now, in `.env` format. |
 | `--verbose` | With any command: print every kaggle CLI command before it runs. |
 
 ---
@@ -1293,13 +1223,13 @@ Run `kenv shim` to write `kenv_shim.py` into the project.
 
 | Part | What it shows |
 |---|---|
-| **Activity bar** (far left) | Switches between Overview, the version workspace, Compare versions, Ollama models and GPU quota. |
+| **Activity bar** (far left) | Switches between Overview, the version workspace, Compare versions, LiteLLM and GPU quota. |
 | **Explorer** | Every version grouped by branch, with its commit message, tags, first metric and when it was last used. A pulsing dot marks a version with a running session. |
 | **Workspace tabs** | For the selected version: Sessions, Runs and metrics, Resources (RAM, VRAM, CPU, disk and runtime charts), Inputs and outputs (sizes and hashes), Dependencies, and Logs in a terminal view with search. |
 | **Session strip** (bottom of the workspace) | Every session of the project in the order it ran, GPU and CPU in different colours. Click a block to open that version. |
 | **Status bar** | Current branch, active version, the GPU-hours estimate, the theme switch and the kenv version. |
 
-Other pages: Overview (branches, all versions, the active version), Compare versions (code changes with line numbers, libraries, metrics, datasets), GPU quota, and Ollama models with the build history and where the models are stored.
+Other pages: Overview (branches, all versions, the active version), Compare versions (code changes with line numbers, libraries, metrics, datasets), GPU quota, and LiteLLM (gateway URL, OpenAI base URL, admin UI link and the current credentials).
 
 | Shortcut | Does |
 |---|---|
@@ -1358,7 +1288,8 @@ Files kenv creates:
 | `<project>/.kenv/` | Versions (`vN/`), `core.toml`, logs, session times, sync hashes, attached datasets. |
 | `<project>/.kenvignore` | Paths excluded from sync. |
 | `<project>/kenv_shim.py` | Written automatically; keeps `from kenv_shim import kenv` safe. |
-| `<project>/.kenv/ollama.json` | `kenv ollama`: where the models are stored on Kaggle (dataset or builder output) and the model list, and the dev-session URL while a session runs. |
+| `<project>/.kenv/litellm.json` | `kenv litellm`: the running gateway's URL and kernel. No credentials. |
+| `~/.kenv/litellm/` | The gateway credentials (`current.json`, `litellm.env`), mode 600, removed when the session ends. |
 | `~/.kenv/sessions` | Per-machine session state. |
 
 ---
@@ -1431,7 +1362,7 @@ Remove-Item -Recurse -Force "$env:LOCALAPPDATA\kenv", "$env:USERPROFILE\.kenv"
 
 Then remove `%LOCALAPPDATA%\kenv` from your user `PATH` (System Properties → Environment Variables).
 
-Project folders keep their own `.kenv/`; delete it per project if you want it gone. Kaggle-side leftovers are not removed by uninstalling: delete them on kaggle.com (`kenv --sweep` first removes leftover `kenv-*` kernels; the `ollama-kenv-builder` kernel and your datasets are only deleted by hand).
+Project folders keep their own `.kenv/`; delete it per project if you want it gone. Kaggle-side leftovers are not removed by uninstalling: delete them on kaggle.com (`kenv --sweep` first removes leftover `kenv-*` kernels; your datasets are only deleted by hand).
 
 ---
 
@@ -1446,9 +1377,9 @@ Project folders keep their own `.kenv/`; delete it per project if you want it go
 | `relay NOT reachable` | Check your connection or firewall, or set `KENV_RELAY` to your own ntfy server. |
 | `kenv ui` says the dashboard files were not found | Copy the `kenv_ui` folder next to the installed `kenv.py` (see [Update](#update)), unset an old `KENV_UI_DIR`, or build the dashboard. |
 | `kenv ui` shows the old dashboard | An old launcher still sets `KENV_UI_DIR` to `kenv_phase5_ui`: rewrite the launcher as in [Update](#update). |
-| `unrecognized arguments: --model` (or `ollama` is unknown) | You are running an older `kenv.py`. Update it ([Update](#update)) and check `kenv --version`. |
-| Ollama build: `No space left on device` | Update kenv: models now go to the kernel's scratch disk, not the ~20 GB `/kaggle/working`. |
-| Ollama build downloads a multi-GB tar to my PC | Update to kenv 1.8 or newer: the build is stored on Kaggle and nothing is downloaded. Only `--upload local` brings the tar to your machine. |
+| `unrecognized arguments: --model` (or `litellm` is unknown) | You are running an older `kenv.py`. Update it ([Update](#update)) and check `kenv --version`. |
+| `kenv litellm serve` times out | The first start installs packages and PostgreSQL and can take several minutes: retry with `--startup 1800`. Check that Kaggle internet access is on for your account. |
+| `kenv litellm creds` says no gateway is running | The session ended, so its credentials were removed. Start a new one with `kenv litellm serve`. |
 | "This folder is not a kenv project" | Run `kenv init` in your project folder (or a folder below it). |
 | Leftover kernels after a crash | `kenv --sweep`. |
 | GPU not available | Availability depends on your Kaggle account and quota. Try `kenv gpu t4`, `kenv gpu l4`, or check phone verification on Kaggle. |

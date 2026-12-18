@@ -2,9 +2,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./icons.jsx";
 import { Chart } from "./charts.jsx";
-import { UPLOADS, ago, dur, human, isGpu, num, plural, useApi, when } from "./lib.js";
+import { ago, dur, human, isGpu, num, plural, useApi, when } from "./lib.js";
 import {
-  Branch, Cmd, Empty, Fail, Hash, Mark, Meter, Metric, Notice, Pane, Readout, Readouts, Search, Select, State, Switch, Table,
+  Branch, Cmd, CopyButton, Empty, Fail, Hash, Mark, Meter, Metric, Notice, Pane, Readout, Readouts, Search, Select, State, Switch, Table,
   Tag, Tags, Wait,
 } from "./ui.jsx";
 
@@ -35,11 +35,11 @@ function Lineage({ ov, version, pick }) {
   );
 }
 
-export function Overview({ ov, live, rows, version, pick, quota, ollama }) {
+export function Overview({ ov, live, rows, version, pick, quota, gateway }) {
   const sessions = rows.reduce((a, r) => a + (r.sessions || 0), 0);
   const total = rows.reduce((a, r) => a + (r.total_s || 0), 0);
   const act = rows.find((r) => r.version === ov.active);
-  const ds = ollama && ollama.dataset;
+  const gw = gateway && gateway.serve;
   const cols = [
     { title: "Version", render: (r) => <span className="vcell"><b>{r.version}</b>{r.name ? <span className="dim">{r.name}</span> : null}</span>, sort: (a, b) => Number(a.version.slice(1)) - Number(b.version.slice(1)) },
     { title: "Labels", render: (r) => <Tags>{r.active ? <State tone="good">active</State> : null}{r.tags.map((x) => <Tag key={x} icon="tag">{x}</Tag>)}{r.auto ? <Tag>auto-save</Tag> : null}</Tags> },
@@ -71,13 +71,13 @@ export function Overview({ ov, live, rows, version, pick, quota, ollama }) {
               <Tags><Metrics m={act.metrics} /></Tags>
             </div>) : <Empty>No active version. Run <code>kenv init</code> to create v1.</Empty>}
         </Pane>
-        <Pane title="Ollama models" extra={<button type="button" className="link" onClick={() => pick(null, "ollama")}>Open Ollama</button>}>
-          {ds ? (
+        <Pane title="LiteLLM gateway" extra={<button type="button" className="link" onClick={() => pick(null, "litellm")}>Open LiteLLM</button>}>
+          {gw && gw.running && gw.url ? (
             <div className="summary">
-              <code className="ref">{ds.ref}</code>
-              <Tags>{(ds.models || []).map((m) => <Tag key={m.name} icon="ollama" mono>{m.name}</Tag>)}</Tags>
-              <p className="dim">{plural((ds.models || []).length, "model")}, {human(ds.tar_bytes)}, updated {ago(ds.updated)}. {ds.store === "kernel-output" ? "Kept on Kaggle as the builder's output." : "Stored as a private Kaggle dataset."}</p>
-            </div>) : <Empty>No models stored yet. Build them on Kaggle with <code>kenv ollama dataset build --model qwen2.5-coder:7b</code></Empty>}
+              <code className="ref">{gw.url}</code>
+              <Tags><State tone="live">running</State>{gw.litellm_version ? <Tag mono>litellm {gw.litellm_version}</Tag> : null}</Tags>
+              <p className="dim">Started {ago(gw.started)} on a Kaggle CPU kernel. The credentials of this run are on the LiteLLM page.</p>
+            </div>) : <Empty>No gateway running. Start one on Kaggle with <code>kenv litellm serve</code></Empty>}
         </Pane>
       </div>
       <Pane title="Branches"><Lineage ov={ov} version={version} pick={pick} /></Pane>
@@ -89,7 +89,7 @@ export function Overview({ ov, live, rows, version, pick, quota, ollama }) {
 }
 
 // ---------------------------------------------------------------- version pages
-const KIND = { "ollama-build": "Ollama build", "ollama-serve": "Ollama serve" };
+const KIND = { "litellm-serve": "LiteLLM gateway" };
 
 function SessionBars({ sessions }) {
   const max = Math.max(1, ...sessions.map((s) => s.duration_s || 0));
@@ -106,7 +106,7 @@ function SessionBars({ sessions }) {
             <span className="num">{dur(s.duration_s)}</span>
           </div>
           <div className="meta">
-            {KIND[s.kind] ? <Tag icon="ollama">{KIND[s.kind]}</Tag> : null}
+            {KIND[s.kind] ? <Tag icon="gateway">{KIND[s.kind]}</Tag> : null}
             <Tag>{isGpu(s.gpu) ? `GPU ${s.gpu}` : "CPU"}</Tag>
             {(s.gpu_log || []).length ? <Tag title="Accelerator switches during the session">{plural(s.gpu_log.length, "switch", "switches")}</Tag> : null}
           </div>
@@ -376,88 +376,85 @@ export function Quota({ q }) {
   );
 }
 
-export function Ollama({ q }) {
+const CRED_NOTE = {
+  LITELLM_MASTER_KEY: "admin key and the admin UI password",
+  LITELLM_SALT_KEY: "encrypts the provider keys stored in the database",
+  POSTGRES_PASSWORD: "password of this session's PostgreSQL",
+};
+
+function Credentials({ creds, env }) {
+  const [show, setShow] = useState(false);
+  const secret = (k) => /KEY|PASSWORD/.test(k);
+  const hide = (v) => (v.length > 14 ? `${v.slice(0, 6)}${"\u2022".repeat(10)}${v.slice(-4)}` : "\u2022".repeat(10));
+  return (
+    <Pane title="Credentials of this run" hint="new on every run" extra={<button type="button" className="link" onClick={() => setShow((x) => !x)}>{show ? "Hide values" : "Show values"}</button>}>
+      <Table rowKey="k" rows={Object.entries(creds).map(([k, v]) => ({ k, v }))} empty="No credentials"
+        cols={[
+          { title: "Name", render: (r) => <code><b>{r.k}</b></code> },
+          { title: "Value", render: (r) => <span className="hash"><code>{secret(r.k) && !show ? hide(r.v) : r.v}</code></span> },
+          { title: "What it is", render: (r) => <span className="dim">{CRED_NOTE[r.k] || ""}</span> },
+          { title: "", align: "right", render: (r) => <CopyButton text={r.v} /> },
+        ]} />
+      <p className="note">The whole .env, with the public URL, ready to paste or save:</p>
+      <Cmd prompt={false}>{show ? env : env.replace(/^(\w*(?:KEY|PASSWORD)\w*)=.*$/gm, "$1=\u2022\u2022\u2022\u2022\u2022\u2022")}</Cmd>
+      <CopyButton text={env} label="Copy the .env" />
+      <Notice tone="warn" title="Anyone with the URL and the master key controls this gateway. These values stop working when the session ends." />
+    </Pane>
+  );
+}
+
+export function LiteLLM({ q }) {
   return (
     <Wait q={q}>{(o) => {
-      const d = o.dataset;
-      const models = (d && d.models) || [];
-      const biggest = Math.max(1, ...models.map((m) => m.size || 0));
-      const name = d ? d.ref.split("/")[1] : o.default_name;
-      const up = d ? (UPLOADS[d.upload_method] || UPLOADS.local) : null;
-      const inOutput = d && d.store === "kernel-output";
-      const kernel = d && (d.kernel || d.builder);
-      const first = models.length ? models[0].name : "qwen2.5-coder:7b";
+      const s = o.serve;
+      const run = !!(s && s.running && s.url);
       return (
         <div className="stack">
-          {!d ? (
-            <Pane title="No models stored yet">
-              <p>Ollama models are built and stored on Kaggle, so a dev session never downloads them again and nothing lands on this machine. Start a build from your terminal:</p>
-              <Cmd>kenv ollama dataset build --model qwen2.5-coder:7b</Cmd>
+          {!s ? (
+            <Pane title="No gateway started yet">
+              <p>LiteLLM's quickstart (gateway, PostgreSQL and admin UI) runs on a Kaggle kernel, so it uses Kaggle's CPU, RAM and bandwidth and none of yours. Start it from your terminal:</p>
+              <Cmd>kenv litellm serve</Cmd>
             </Pane>) : (<>
               <Readouts>
-                <Readout label={inOutput ? "Kept in kernel output" : "Dataset"} sub={`updated ${ago(d.updated)}`}
-                  value={<a className="ref" href={inOutput ? `https://www.kaggle.com/code/${kernel}/output` : `https://www.kaggle.com/datasets/${d.ref}`} target="_blank" rel="noreferrer">{inOutput ? kernel : d.ref}<Icon name="external" size={13} /></a>} />
-                <Readout label="Models" value={models.length} sub={`${models.filter((m) => m.source === "gguf").length} imported from GGUF`} />
-                <Readout label="Packed size" value={human(d.tar_bytes)} sub={`ollama ${d.ollama_version || "?"}`} />
-                <Readout label="Stored by" value={up.label} sub={up.note} tone={up.tone} />
+                <Readout label="Gateway" value={run ? "online" : "ended"} tone={run ? "live" : ""} sub={run ? `started ${ago(s.started)}` : `ended ${ago(s.ended)}${s.ended_by ? `, ${s.ended_by}` : ""}`} />
+                <Readout label="LiteLLM" value={s.litellm_version || "-"} sub="proxy, in a clean virtualenv" />
+                <Readout label="Session" value={s.session} sub={`version ${s.version}`} />
+                <Readout label="Kernel" value={<a className="ref" href={`https://www.kaggle.com/code/${s.kernel}`} target="_blank" rel="noreferrer">{s.kernel}<Icon name="external" size={13} /></a>} sub="private, CPU" />
               </Readouts>
-              {inOutput ? (
-                <Notice tone="warn" title="The models are on Kaggle, but not yet a dataset">
-                  The builder kernel could not upload a dataset by itself, so the tar stays in its saved output. Dev sessions attach that output and still start without a download. It is replaced by the next build and holds about 20 GB at most.
-                  {d.upload_error ? <code className="why">{d.upload_error}</code> : null}
-                </Notice>) : null}
-              {d.upload_method === "local" ? <Notice title="This build went through this machine">It was run with --upload local. Leave that option out and the next build stays on Kaggle.</Notice> : null}
-              <Pane title="Stored models" flush>
-                <Table rowKey="name" rows={models}
-                  cols={[
-                    { title: "Model", render: (m) => <span className="hash"><code><b>{m.name}</b></code></span> },
-                    { title: "Size", width: "32%", render: (m) => <div className="sizebar"><div className="bar"><i style={{ width: `${(100 * (m.size || 0)) / biggest}%` }} /></div><span className="num">{human(m.size)}</span></div>, sort: (a, b) => (a.size || 0) - (b.size || 0) },
-                    { title: "Parameters", key: "parameter_size" },
-                    { title: "Quantization", render: (m) => (m.quantization ? <Tag mono>{m.quantization}</Tag> : null) },
-                    { title: "Family", key: "family" },
-                    { title: "Source", render: (m) => <Tag>{m.source === "gguf" ? "local GGUF" : m.source === "pull" ? "ollama pull" : m.source}</Tag> },
-                  ]} />
-              </Pane></>)}
-          <Pane title="Dev session" hint="kenv ollama serve" extra={o.serve && o.serve.running ? <State tone="live">running</State> : null}>
-            {!o.serve ? <Empty>Not started yet. Start a GPU session with <code>kenv ollama serve --model {first}</code></Empty> : (
-              <div className="summary">
-                <Tags>
-                  <Tag icon="ollama" mono>{o.serve.model}</Tag><Tag>{(o.serve.gpu || "").toUpperCase()}</Tag><Tag>context {o.serve.ctx}</Tag>
-                  <span className="dim">{o.serve.running ? `started ${ago(o.serve.started)}` : `ended ${ago(o.serve.ended)}${o.serve.ended_by ? `, ${o.serve.ended_by}` : ""}`}</span>
-                </Tags>
-                {o.serve.running && o.serve.url ? (<>
-                  <p className="note">Base URL for Cline (provider Ollama, "Use custom base URL"):</p>
-                  <Cmd prompt={false}>{o.serve.url}</Cmd>
-                  <Notice tone="warn" title="Anyone with this URL can use the server while the session runs. Do not share it." />
-                </>) : <Empty>No live URL. The session has ended, and a new session gets a new URL.</Empty>}
-              </div>)}
-          </Pane>
+              {run ? (<>
+                <Pane title="Endpoints" extra={<State tone="live">running</State>}>
+                  <p className="note">Gateway URL (it changes whenever a new session starts):</p>
+                  <Cmd prompt={false}>{s.url}</Cmd>
+                  <p className="note">OpenAI-compatible base URL for your apps and agents:</p>
+                  <Cmd prompt={false}>{`${s.url}/v1`}</Cmd>
+                  {s.ui_url ? <>
+                    <p className="note">Admin UI (user <code>admin</code>, password is the master key):</p>
+                    <p><a href={s.ui_url} target="_blank" rel="noreferrer"><code>{s.ui_url}</code></a></p>
+                  </> : <p className="note">This LiteLLM build ships no admin UI. Add provider keys through the API (<code>/model/new</code>) with the master key.</p>}
+                </Pane>
+                {o.creds ? <Credentials creds={o.creds} env={o.env} /> : (
+                  <Notice tone="warn" title="The credentials are not on this machine">They are written when the session starts and removed when it ends. If this session was started from another machine, run kenv litellm creds there.</Notice>)}
+              </>) : <Empty>No live URL. The session has ended, its database is deleted and a new session gets a new URL and new credentials.</Empty>}
+            </>)}
           <div className="cols-2">
-            <Pane title="Builds" flush>
-              <Table rowKey={(r) => r.sid || r.start} page={8} rows={o.builds} empty="No builds logged in this project"
+            <Pane title="Sessions" flush>
+              <Table rowKey={(r) => r.sid || r.start} page={8} rows={o.serves} empty="No gateway sessions logged in this project"
                 cols={[
                   { title: "Started", render: (r) => <span title={when(r.start)}>{ago(r.start)}</span> },
                   { title: "Took", align: "right", render: (r) => dur(r.duration_s) },
-                  { title: "Result", render: (r) => <State tone={r.status === "ok" ? "good" : r.status === "running" ? "live" : "bad"} title={r.error}>{r.status || r.ended_by || r.state}</State> },
+                  { title: "State", render: (r) => <State tone={r.state === "running" ? "live" : "good"}>{r.state === "running" ? "running" : r.ended_by || r.state}</State> },
                   { title: "Logged in", key: "version" },
                 ]} />
             </Pane>
             <Pane title="Commands">
-              <p className="note">Add a model. The build runs on Kaggle and keeps the models already stored:</p>
-              <Cmd>{`kenv ollama dataset build --model llama3.2:3b --name ${name}`}</Cmd>
-              <p className="note">Import a GGUF file from this machine:</p>
-              <Cmd>kenv ollama dataset add-gguf ./model.gguf --name my-model</Cmd>
-              <p className="note">List what is stored:</p>
-              <Cmd>kenv ollama dataset</Cmd>
-              <p className="note">Start a GPU dev session for Cline:</p>
-              <Cmd>{`kenv ollama serve --model ${first} --gpu t4 --ctx 16384`}</Cmd>
-              {o.builder ? <p className="note">Builder kernel: <a href={`https://www.kaggle.com/code/${o.builder}`} target="_blank" rel="noreferrer"><code>{o.builder}</code></a></p> : null}
+              <p className="note">Start a gateway on Kaggle (new URL and credentials every run):</p>
+              <Cmd>kenv litellm serve</Cmd>
+              <p className="note">Print the credentials of the running gateway as a .env file:</p>
+              <Cmd>kenv litellm creds</Cmd>
+              <p className="note">Write the .env somewhere else:</p>
+              <Cmd>kenv litellm serve --out ./gateway.env</Cmd>
             </Pane>
           </div>
-          {Object.keys(o.gguf_sources || {}).length ? (
-            <Pane title="GGUF source datasets">
-              <Tags>{Object.entries(o.gguf_sources).map(([m, r]) => <Tag key={m} mono><b>{m}</b> from {r}</Tag>)}</Tags>
-            </Pane>) : null}
         </div>);
     }}</Wait>
   );

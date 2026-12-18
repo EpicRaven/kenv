@@ -66,11 +66,3 @@ export const ago = (iso) => {
 export const num = (x) => (typeof x === "number" ? (Number.isInteger(x) ? x : Number(x.toPrecision(5))) : x);
 export const isGpu = (g) => !!g && g !== "none";
 export const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
-
-// How the Ollama models got stored (see OLLAMA_METHODS in kenv.py).
-export const UPLOADS = {
-  kernel: { label: "Kaggle Secrets", note: "the builder kernel uploaded it", tone: "good" },
-  kagglehub: { label: "Session login", note: "the builder kernel uploaded it", tone: "good" },
-  output: { label: "Builder output", note: "kept on Kaggle, no dataset yet", tone: "warn" },
-  local: { label: "This machine", note: "the tar was downloaded here first", tone: "warn" },
-};

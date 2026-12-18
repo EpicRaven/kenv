@@ -6,13 +6,13 @@ import { createRoot } from "react-dom/client";
 import { Icon } from "./icons.jsx";
 import { ago, copyText, dur, isGpu, num, plural, store, useApi, when } from "./lib.js";
 import { Branch, Empty, Fail, Meter, Metric, Pane, Spinner, State, Tag, Tags, Wait } from "./ui.jsx";
-import { Deps, Diff, IO, Logs, Ollama, Overview, Quota, Resources, Runs, Sessions } from "./pages.jsx";
+import { Deps, Diff, IO, LiteLLM, Logs, Overview, Quota, Resources, Runs, Sessions } from "./pages.jsx";
 
 const AREAS = [
   { key: "overview", label: "Overview", icon: "overview" },
   { key: "version", label: "Version workspace", icon: "versions" },
   { key: "diff", label: "Compare versions", icon: "diff", multi: true },
-  { key: "ollama", label: "Ollama models", icon: "ollama" },
+  { key: "litellm", label: "LiteLLM gateway", icon: "gateway" },
   { key: "quota", label: "GPU quota", icon: "quota", multi: true },
 ];
 const TABS = [
@@ -186,7 +186,7 @@ function Workspace({ mode, setMode }) {
 
   const det = useApi("version", { v: version }, !!version && area === "version", 15000);
   const quotaQ = useApi("quota", {}, !!(ov.data && !ov.data.only), 60000);
-  const olQ = useApi("ollama", {}, !!ov.data, 30000);
+  const llQ = useApi("litellm", {}, !!ov.data, 15000);
 
   const go = useCallback((p) => setPage(p === "version" ? lastTab : p), [lastTab]);
   const pick = useCallback((v, p) => {
@@ -195,7 +195,7 @@ function Workspace({ mode, setMode }) {
     if (window.innerWidth <= 900) setExplorer(false);
   }, [lastTab]);
   const toggleExplorer = useCallback(() => setExplorer((x) => { store.set("kenv-ui-explorer", x ? "0" : "1"); return !x; }), []);
-  const reload = useCallback(() => { ov.reload(); det.reload(); quotaQ.reload(); olQ.reload(); setToast("Reloaded"); }, [ov, det, quotaQ, olQ]);
+  const reload = useCallback(() => { ov.reload(); det.reload(); quotaQ.reload(); llQ.reload(); setToast("Reloaded"); }, [ov, det, quotaQ, llQ]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -217,7 +217,6 @@ function Workspace({ mode, setMode }) {
   const commands = useMemo(() => {
     if (!o) return [];
     const say = (text) => async () => setToast((await copyText(text)) ? "Copied to the clipboard" : "Could not copy");
-    const first = olQ.data && olQ.data.dataset && (olQ.data.dataset.models || []).length ? olQ.data.dataset.models[0].name : "qwen2.5-coder:7b";
     return [
       ...PAGES.filter((p) => !(o.only && p.multi)).map((p) => ({ group: "Go to", label: p.label, icon: p.icon, hint: isTab(p.key) ? version || "" : "", run: () => setPage(p.key) })),
       ...[...rows].reverse().map((r) => ({ group: "Open version", label: `${r.version}${r.name ? " " + r.name : ""}`, icon: "versions", hint: r.message || r.branch, run: () => pick(r.version) })),
@@ -225,23 +224,23 @@ function Workspace({ mode, setMode }) {
       { group: "View", label: "Reload the data", icon: "reload", run: reload },
       ...Object.entries(THEMES).map(([k, t]) => ({ group: "View", label: `Theme: ${t.label}`, icon: t.icon, hint: mode === k ? "current" : "", run: () => setMode(k) })),
       ...[["Start a session in this folder", "kenv init"], ["Run a script on Kaggle", "kenv run train.py"], ["Commit a version", 'kenv commit -m "message"'],
-        ["Kernel usage", "kenv status"], ["Build Ollama models on Kaggle", `kenv ollama dataset build --model ${first}`], ["Serve a model on a Kaggle GPU", `kenv ollama serve --model ${first}`]]
+        ["Kernel usage", "kenv status"], ["Start a LiteLLM gateway on Kaggle", "kenv litellm serve"], ["Print the gateway credentials", "kenv litellm creds"]]
         .map(([label, cmd]) => ({ group: "Copy a terminal command", label, icon: "copy", hint: cmd, run: say(cmd) })),
     ];
-  }, [o, rows, version, explorer, mode, olQ.data, pick, reload, toggleExplorer, setMode]);
+  }, [o, rows, version, explorer, mode, llQ.data, pick, reload, toggleExplorer, setMode]);
 
   if (ov.error && !o) return <div className="boot"><img src="/logo.svg" alt="" /><Fail error={ov.error} /></div>;
   if (!o) return <div className="boot"><img src="/logo.svg" alt="" /><Spinner label="Loading the project" /></div>;
 
   const quota = quotaQ.data;
-  const running = (o.timeline || []).filter((s) => s.state === "running");   // kenv sessions and `kenv ollama serve` alike
+  const running = (o.timeline || []).filter((s) => s.state === "running");   // kenv sessions and `kenv litellm serve` alike
   const live = o.live || running.length > 0;
   const cur = rows.find((r) => r.version === version);
   const meta = PAGES.find((p) => p.key === page) || PAGES[0];
-  const nModels = olQ.data && olQ.data.dataset ? (olQ.data.dataset.models || []).length : 0;
+  const gwUp = !!(llQ.data && llQ.data.serve && llQ.data.serve.running);
   const panel = (fn) => <Wait q={det}>{(d) => (d.version === version ? <><Fail error={d.core_error} />{fn(d)}</> : <div className="center"><Spinner /></div>)}</Wait>;
   const body = {
-    overview: () => <Overview ov={o} live={live} rows={rows} version={version} pick={pick} quota={quota} ollama={olQ.data} />,
+    overview: () => <Overview ov={o} live={live} rows={rows} version={version} pick={pick} quota={quota} gateway={llQ.data} />,
     sessions: () => panel((d) => <Sessions d={d} />),
     runs: () => panel((d) => <Runs d={d} rows={rows} />),
     resources: () => panel((d) => <Resources d={d} rows={rows} />),
@@ -250,10 +249,10 @@ function Workspace({ mode, setMode }) {
     logs: () => panel((d) => <Logs d={d} live={o.live} />),
     diff: () => <Diff rows={rows} />,
     quota: () => <Quota q={quota} />,
-    ollama: () => <Ollama q={olQ} />,
+    litellm: () => <LiteLLM q={llQ} />,
   }[page];
   const theme = THEMES[mode] || THEMES.dark;
-  const noVersions = rows.length === 0 && page !== "ollama" && page !== "quota";
+  const noVersions = rows.length === 0 && page !== "litellm" && page !== "quota";
 
   return (
     <div className={`app ${explorer ? "" : "no-explorer"}`}>
@@ -262,7 +261,7 @@ function Workspace({ mode, setMode }) {
         {AREAS.filter((a) => !(o.only && a.multi)).map((a) => (
           <button type="button" key={a.key} className={`act ${area === a.key ? "on" : ""}`} title={a.label} aria-label={a.label} aria-current={area === a.key ? "page" : undefined} onClick={() => go(a.key)}>
             <Icon name={a.icon} size={18} />
-            {a.key === "ollama" && nModels ? <i className="badge">{nModels}</i> : null}
+            {a.key === "litellm" && gwUp ? <i className="badge">on</i> : null}
           </button>))}
         <span className="grow" />
         <button type="button" className="act" title="Command palette (Ctrl+K)" aria-label="Open the command palette" onClick={() => setPalette(true)}><Icon name="cmd" size={18} /></button>

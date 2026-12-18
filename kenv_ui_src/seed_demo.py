@@ -84,29 +84,20 @@ mk("v3", branch="tuning", msg="xgboost experiment", parent="v2", age_days=1)
 v4 = proj.new_version("scratch"); proj.set_active("v3")
 k.QUOTA_FILE.parent.mkdir(parents=True, exist_ok=True)
 k.write_json(k.QUOTA_FILE, {"weekly_gpu_hours": 30.0, "warn": [80, 95], "projects": [str(root)]})
-# `kenv ollama dataset build`: the models dataset + two logged builds (one failed)
-proj.save_ollama({"dataset": {"ref": "adaeze/ollama-models", "updated": k.iso(now - 2 * H), "upload_method": "kagglehub", "store": "dataset",
-                              "builder": "adaeze/ollama-kenv-builder", "tar_bytes": 9_480_000_000, "ollama_version": "0.12.6",
-                              "models": [{"name": "qwen2.5-coder:7b", "size": 4_683_087_332, "parameter_size": "7.6B", "quantization": "Q4_K_M", "family": "qwen2", "source": "pull"},
-                                         {"name": "llama3.2:3b", "size": 2_019_393_189, "parameter_size": "3.2B", "quantization": "Q4_K_M", "family": "llama", "source": "pull"},
-                                         {"name": "naija-coder:q4", "size": 2_775_000_000, "parameter_size": "4B", "quantization": "Q4_K_M", "family": "gemma3", "source": "gguf"}]},
-                  "gguf_sources": {"naija-coder:q4": "adaeze/ollama-models-gguf-naija-coder-q4"}})
+# `kenv litellm serve`: one finished gateway session and one that is still running (pid 1 is always alive, so the
+# dashboard shows it as live). The credentials are made up; the real ones are new on every run.
 sess = proj.sessions("v3")
-for sid, ago_h, mins, ok in (("ob1", 30, 14, False), ("ob2", 3, 22, True)):
-    sess.append({"sid": sid, "session": "ollama-build", "start": k.iso(now - ago_h * H), "end": k.iso(now - ago_h * H + mins * 60),
-                 "duration_s": mins * 60, "ended_by": "clean exit" if ok else "build failed", "last_seen": k.iso(now - ago_h * H + mins * 60),
-                 "idle_min": 20, "gpu": "none", "pid": 1, "kind": "ollama-build"})
-    run = {"kind": "ollama-build", "label": "dataset ollama-models", "session": sid, "started": k.iso(now - ago_h * H),
-           "duration_s": mins * 60.0, "status": "ok" if ok else "failed", "exit_code": 0 if ok else 1,
-           **({} if ok else {"error": "ollama pull qwen2.5-coder:7bb: file does not exist"})}
-    k.CoreStore(proj, "v3").update(lambda doc, run=run: k.core_add_runs(doc, [run]))
-# `kenv ollama serve`: a dev session that is still running (pid 1 is always alive, so the dashboard shows it as live)
-sess.append({"sid": "os1", "session": "ollama-lagos-price-model", "start": k.iso(now - 40 * 60), "end": None, "duration_s": None,
-             "ended_by": None, "last_seen": k.iso(now - 30), "idle_min": 20, "gpu": "NvidiaTeslaT4", "pid": 1, "kind": "ollama-serve"})
-st = proj.ollama_state()
-st["serve"] = {"url": "https://quiet-otter-demo.trycloudflare.com", "model": "qwen2.5-coder:7b", "models": ["qwen2.5-coder:7b"], "ctx": 16384,
-               "gpu": "t4", "kernel": "adaeze/kenv-ollama-lagos-price-model", "session": "ollama-lagos-price-model", "sid": "os1",
-               "version": "v3", "started": k.iso(now - 40 * 60), "dataset": "adaeze/ollama-models"}
-proj.save_ollama(st)
+sess.append({"sid": "lg1", "session": "litellm-lagos-price-model", "start": k.iso(now - 9 * H), "end": k.iso(now - 9 * H + 95 * 60),
+             "duration_s": 95 * 60, "ended_by": "ctrl-c", "last_seen": k.iso(now - 9 * H + 95 * 60), "idle_min": 20, "gpu": "none",
+             "pid": 1, "kind": "litellm-serve"})
+sess.append({"sid": "lg2", "session": "litellm-lagos-price-model", "start": k.iso(now - 40 * 60), "end": None, "duration_s": None,
+             "ended_by": None, "last_seen": k.iso(now - 30), "idle_min": 20, "gpu": "none", "pid": 1, "kind": "litellm-serve"})
+url = "https://quiet-otter-demo.trycloudflare.com"
+creds = k.litellm_new_creds()
+k.write_json(proj.kdir / k.LITELLM_FILE, {"serve": {"url": url, "ui_url": url + "/ui", "kernel": "adaeze/kenv-litellm-lagos-price-model",
+             "session": "litellm-lagos-price-model", "sid": "lg2", "version": "v3", "started": k.iso(now - 40 * 60),
+             "litellm_version": "1.80.0", "env_file": str(k.LITELLM_HOME / "litellm.env")}})
+k.write_private(k.LITELLM_HOME / "current.json", json.dumps({"sid": "lg2", "session": "litellm-lagos-price-model", "project": str(root),
+             "url": url, "ui_url": url + "/ui", "started": k.iso(now - 40 * 60), "litellm_version": "1.80.0", "creds": creds}))
 proj._save_sessions("v3", sess)
 print("seeded", root, "versions:", proj.version_names())
